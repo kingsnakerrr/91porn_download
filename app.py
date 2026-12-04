@@ -1,3 +1,5 @@
+import base64
+from cryptography.fernet import Fernet, InvalidToken
 import os, sqlite3, secrets, hashlib, hmac, json, time, threading, random, shutil, logging, re, socket
 from starlette.concurrency import run_in_threadpool
 from pathlib import Path
@@ -20,12 +22,15 @@ STORAGE_ROOTS={str(MEDIA_ROOT):HOST_MEDIA_ROOT, **json.loads(os.environ.get('EXT
 SECRET=os.environ.get('SESSION_SECRET','')
 if len(SECRET)<32: raise RuntimeError('Set SESSION_SECRET with at least 32 characters')
 ENV=Environment(loader=FileSystemLoader(BASE/'templates'),autoescape=select_autoescape(['html']))
+ENV.filters['source_time']=lambda t: datetime.fromtimestamp(t,ZoneInfo('UTC')).strftime('%Y-%m-%d %H:%M:%S UTC')
 STOP=threading.Event(); WAKE=threading.Event(); LOG=logging.getLogger('media')
-DEFAULTS={'feed_url':'','allowed_hosts':'','enabled':'0','schedule_mode':'home','hour':'04:00','timezone':'Asia/Shanghai','pages':'3','count':'10','media_path':'/media','auto_upload':'0','bot_token':'','channel':'','bot_admins':'','bot_commands':'0','bot_api':'https://api.telegram.org','max_mb':'2048','min_free_mb':'1024','authorized':'0','bot_mode':'external','local_api_id':'','local_api_hash':'','send_mode':'document'}
+DEFAULTS={'feed_url':'','allowed_hosts':'','enabled':'0','schedule_mode':'home','hour':'04:00','timezone':'Asia/Shanghai','pages':'3','count':'10','media_path':'/media','auto_upload':'0','bot_token':'','channel':'','bot_admins':'','bot_commands':'0','bot_api':'https://api.telegram.org','max_mb':'2048','min_free_mb':'1024','authorized':'0','bot_mode':'external','local_api_id':'','local_api_hash':'','send_mode':'document','feed_cookie':'','feed_cookie_origin':'','cookie_watch':'0','cookie_interval':'60','cookie_notify':'1'}
 
 LOCAL_API='http://telegram-bot-api:8081'
 LOCAL_CONFIG=Path(os.environ.get('LOCAL_BOT_CONFIG_DIR','/local-bot-config'))
 TG_LOCK=threading.RLock()
+SOURCE_LOCK=threading.RLock()
+COOKIE_CIPHER=Fernet(base64.urlsafe_b64encode(hmac.new(SECRET.encode(),b'remi-source-cookie-v1',hashlib.sha256).digest()))
 # Never log request URLs containing bot tokens.
 logging.getLogger('httpx').setLevel(logging.WARNING)
 logging.getLogger('httpcore').setLevel(logging.WARNING)
@@ -111,15 +116,120 @@ def checked_url(url,s):
     if u.scheme!='https' or u.hostname not in hosts or u.username or u.password or u.port not in (None,443): raise ValueError('媒体源必须是已授权 HTTPS 白名单域名')
     return url
 
+def source_origin(url):
+    u=urlsplit(url)
+    return f'https://{u.hostname}' if u.scheme=='https' and u.hostname and u.port in (None,443) else ''
+
+def source_headers(s,url):
+    if not s.get('feed_cookie') or source_origin(url)!=s.get('feed_cookie_origin'):
+        return {}
+    try: value=COOKIE_CIPHER.decrypt(s['feed_cookie'].encode()).decode('ascii')
+    except (InvalidToken,UnicodeError): raise ValueError('Cookie 无法解密，请重新保存')
+    return {'Cookie':value}
+
+def source_key(s):
+    return hashlib.sha256(json.dumps([s.get(k,'') for k in ('feed_url','allowed_hosts','feed_cookie','feed_cookie_origin','authorized')],ensure_ascii=True).encode()).hexdigest()
+
+def source_state(s):
+    try: state=json.loads(s.get('source_state','{}'))
+    except (ValueError,TypeError): state={}
+    return state if state.get('key')==source_key(s) else {}
+
+class SourceAuthError(ValueError): pass
+
+def record_source(s,status,detail):
+    with SOURCE_LOCK:
+        current=settings()
+        if source_key(s)!=source_key(current): return
+        state=source_state(current)
+        # Transient failures must not clear an existing authentication incident.
+        if status=='ok': state={'key':source_key(s),'sent':{},'attempted':{},'incident':False}
+        elif status=='auth' and not state.get('incident'):
+            state={'key':source_key(s),'sent':{},'attempted':{},'incident':True}
+        state.update(key=source_key(s),status=status,detail=detail,checked=time.time())
+        put_setting('source_state',json.dumps(state))
+
+def parse_feed_response(r,s):
+    if r.status_code in (401,403):
+        raise SourceAuthError(f'媒体接口 HTTP {r.status_code}：Cookie 可能失效或权限不足')
+    if 300<=r.status_code<400:
+        location=r.headers.get('location','').lower()
+        if any(x in location for x in ('login','signin','sign-in','auth','sso')):
+            raise SourceAuthError('媒体接口跳转到登录/认证页面，Cookie 可能失效')
+        raise ValueError('媒体接口重定向，未跟随；请填写正式 JSON 接口地址')
+    r.raise_for_status()
+    try: data=r.json(); batch=data.get('items') if isinstance(data,dict) else data
+    except ValueError:
+        if 'text/html' in r.headers.get('content-type','').lower() and s.get('feed_cookie'):
+            raise SourceAuthError('媒体接口返回网页而非 JSON，疑似登录失效或接口地址错误')
+        raise ValueError('媒体接口未返回有效 JSON')
+    if not isinstance(batch,list): raise ValueError('媒体清单格式错误：需要 items 数组')
+    for item in batch[:500]:
+        if not isinstance(item,dict) or not all(k in item for k in ('id','title','url')):
+            raise ValueError('媒体清单格式错误：需要 id、title、url')
+        checked_url(str(item['url']),s)
+    return batch
+
+def fetch_feed_page(client,s,page,sort):
+    if s['authorized']!='1' or not s['feed_url']: raise ValueError('请先配置拥有下载和再分发授权的媒体清单')
+    url=checked_url(s['feed_url'],s)
+    try:
+        r=client.get(url,params={'page':page,'sort':sort},headers=source_headers(s,url))
+        batch=parse_feed_response(r,s)
+    except SourceAuthError as e:
+        record_source(s,'auth',str(e)); raise
+    except Exception as e:
+        record_source(s,'error',safe_error(e)); raise
+    record_source(s,'ok','授权 JSON 接口连接成功')
+    return batch
+
+def check_source(s):
+    with httpx.Client(timeout=20,follow_redirects=False,trust_env=False) as client:
+        batch=fetch_feed_page(client,s,1,'latest')
+    return f'媒体接口测试成功：第 1 页返回 {len(batch)} 条记录（未下载）'
+
+def cookie_notifications():
+    # Retry unsuccessful recipients at most every 30 minutes; once delivered,
+    # do not notify that recipient again until a successful source check.
+    s=settings(); state=source_state(s)
+    if s['authorized']!='1' or s['cookie_notify']!='1' or not s['feed_cookie'] or not state.get('incident'): return
+    admins={x.strip() for x in s['bot_admins'].split(',') if re.fullmatch(r'[0-9]+',x.strip())}
+    for recipient in admins:
+        with SOURCE_LOCK:
+            current=settings(); state=source_state(current)
+            if source_key(current)!=source_key(s) or not state.get('incident') or current['cookie_notify']!='1' or recipient not in {x.strip() for x in current['bot_admins'].split(',')}: return
+            if state.get('sent',{}).get(recipient) or time.time()-state.get('attempted',{}).get(recipient,0)<1800: continue
+            state.setdefault('attempted',{})[recipient]=time.time()
+            put_setting('source_state',json.dumps(state))
+        try:
+            tg(current,'sendMessage',data={'chat_id':recipient,'text':'媒体来源认证异常：Cookie 可能已失效，或接口权限不足。请登录管理后台更新 Cookie 并测试媒体来源。'})
+        except Exception as e:
+            event('Cookie 提醒发送失败：'+safe_error(e)); continue
+        with SOURCE_LOCK:
+            latest=settings(); state=source_state(latest)
+            if source_key(latest)==source_key(s) and state.get('incident'):
+                state.setdefault('sent',{})[recipient]=True
+                put_setting('source_state',json.dumps(state))
+        event('已发送 Cookie 认证异常提醒至管理员私聊')
+
+def cookie_worker():
+    while not STOP.is_set():
+        try:
+            s=settings(); state=source_state(s)
+            if s['authorized']=='1' and s['cookie_watch']=='1' and s['feed_cookie'] and s['feed_url'] and time.time()-state.get('checked',0)>=int(s['cookie_interval'])*60:
+                try: check_source(s)
+                except Exception: pass
+            cookie_notifications()
+        except Exception as e: LOG.warning('Source monitor: %s',safe_error(e))
+        STOP.wait(15)
+
 def feed(s,mode,n):
     if s['authorized']!='1' or not s['feed_url']: raise ValueError('请先配置拥有下载和再分发授权的媒体清单')
     url=checked_url(s['feed_url'],s); items=[]
     pages=1 if mode in ('home','trending') else min(n,100) if mode=='pages' else int(s['pages'])
     with httpx.Client(timeout=30,follow_redirects=False,trust_env=False) as client:
         for page in range(1,pages+1):
-            r=client.get(url,params={'page':page,'sort':'trending' if mode=='trending' else 'latest'})
-            r.raise_for_status(); data=r.json(); batch=data['items'] if isinstance(data,dict) else data
-            if not isinstance(batch,list): raise ValueError('媒体清单格式错误')
+            batch=fetch_feed_page(client,s,page,'trending' if mode=='trending' else 'latest')
             items.extend(batch[:500]);
             if not batch: break
     unique={}
@@ -319,7 +429,7 @@ def bot_worker():
 
 @asynccontextmanager
 async def life(app):
-    init(); local_config(settings()); STOP.clear(); threading.Thread(target=worker,daemon=True).start(); threading.Thread(target=bot_worker,daemon=True).start(); yield; STOP.set(); WAKE.set()
+    init(); local_config(settings()); STOP.clear(); threading.Thread(target=worker,daemon=True).start(); threading.Thread(target=bot_worker,daemon=True).start(); threading.Thread(target=cookie_worker,daemon=True).start(); yield; STOP.set(); WAKE.set()
 app=FastAPI(lifespan=life,docs_url=None,redoc_url=None,openapi_url=None)
 app.mount('/static',StaticFiles(directory=BASE/'static'),name='static')
 
@@ -400,7 +510,7 @@ def admin(req:Request):
     require(req,True); s=settings()
     with db() as c:
         rows=c.execute('SELECT * FROM media ORDER BY id DESC LIMIT 100').fetchall(); jobs=c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 30').fetchall(); counts=[c.execute('SELECT count(*) FROM media '+where).fetchone()[0] for where in ['',"WHERE download_state='done'","WHERE upload_state='done'","WHERE download_state='failed' OR upload_state IN ('failed','unknown')"]]
-    return render(req,'admin.html',s=s,local_is_ready=local_ready(s),rows=rows,jobs=jobs,counts=counts,msg=req.query_params.get('msg',''))
+    return render(req,'admin.html',s=s,source=source_state(s),local_is_ready=local_ready(s),rows=rows,jobs=jobs,counts=counts,msg=req.query_params.get('msg',''))
 @app.get('/api/storage/directories')
 def storage_directories(req:Request,path:str='/storage'):
     require(req,True)
@@ -430,7 +540,8 @@ async def save(req:Request):
     require(req,True); f=await form(req); s=settings()
     try:
         for k in DEFAULTS:
-            if k in ('enabled','auto_upload','bot_commands','authorized'): s[k]='1' if k in f else '0'
+            if k in ('enabled','auto_upload','bot_commands','authorized','cookie_watch','cookie_notify'): s[k]='1' if k in f else '0'
+            elif k in ('feed_cookie','feed_cookie_origin'): continue
             elif k in ('bot_token','local_api_hash'):
                 if f.get(k): s[k]=f[k].strip()
             elif k in f: s[k]=f[k].strip()
@@ -439,6 +550,15 @@ async def save(req:Request):
         for k,lo,hi in [('pages',1,100),('count',1,100),('max_mb',1,10000),('min_free_mb',0,1000000)]:
             if not lo<=int(s[k])<=hi: raise ValueError(k+' 超出范围')
         if s['feed_url']: checked_url(s['feed_url'],s)
+        if not 5<=int(s['cookie_interval'])<=1440: raise ValueError('Cookie 检测间隔须为 5–1440 分钟')
+        if f.get('clear_cookie')=='1': s['feed_cookie']=s['feed_cookie_origin']=''
+        elif f.get('source_cookie'):
+            value=f['source_cookie'].strip()
+            if not value or len(value)>8192 or not all(32<=ord(ch)<127 for ch in value): raise ValueError('Cookie 格式无效，请填写单行 Cookie 请求头值')
+            if not s['feed_url']: raise ValueError('请先填写授权 JSON 清单地址')
+            s['feed_cookie']=COOKIE_CIPHER.encrypt(value.encode('ascii')).decode(); s['feed_cookie_origin']=source_origin(s['feed_url'])
+        elif s['feed_cookie'] and source_origin(s['feed_url'])!=s['feed_cookie_origin']:
+            raise ValueError('媒体接口域名已变更，请重新填写或清除旧 Cookie')
         if s['bot_mode'] not in ('local','external') or s['send_mode'] not in ('video','document'): raise ValueError('Telegram 模式无效')
         api=urlsplit(s['bot_api']);
         if api.scheme not in ('http','https') or not api.hostname or api.username or api.password or api.query or api.fragment: raise ValueError('Bot API 地址无效')
@@ -448,13 +568,21 @@ async def save(req:Request):
             if old['bot_mode']=='local' and old.get('local_migrated_bot')==bot_key(old) and old['bot_token']==s['bot_token'] and s['bot_mode']!='local':
                 raise ValueError('该机器人已迁移至本地 API。返回官方服务前请先使用后台的关闭本地会话功能，再等待 Telegram 限制解除。')
             local_config(s)
-            with db() as c:
+            with SOURCE_LOCK, db() as c:
                 for k in DEFAULTS: c.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',(k,s[k]))
             # Avoid polling or uploading until an explicit connection test succeeds.
             if old['bot_mode']!=s['bot_mode'] or ready_key(old)!=ready_key(s) or old['channel']!=s['channel']: put_setting('local_ready_key','')
         finally: TG_LOCK.release()
         WAKE.set(); return redirect('/admin?msg=设置已保存')
     except Exception as e: return HTMLResponse(ENV.get_template('error.html').render(user=user(req),csrf=sign(req.cookies.get('sid','')),msg=safe_error(e)),400)
+@app.post('/source/test')
+async def source_test(req:Request):
+    require(req,True); await form(req)
+    try: msg=await run_in_threadpool(check_source,settings())
+    except Exception as e: msg=safe_error(e)
+    from urllib.parse import quote
+    return redirect('/admin?msg='+quote(msg))
+
 @app.post('/telegram/test')
 async def telegram_test(req:Request):
     require(req,True); f=await form(req)
