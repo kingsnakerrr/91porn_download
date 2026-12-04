@@ -2,14 +2,14 @@
 import base64, hashlib, io, tarfile
 from pathlib import Path
 root=Path(__file__).resolve().parent
-files=['app.py','compose.yaml','Dockerfile','requirements.txt','install-local.sh','README.md','example-feed.json','.gitignore','.dockerignore','build-installer.py']
+files=['app.py','compose.yaml','Dockerfile','requirements.txt','install-local.sh','README.md','example-feed.json','.gitignore','.dockerignore','build-installer.py','storage-setup.py']
 files += [str(p.relative_to(root)) for d in ('static','templates') for p in sorted((root/d).glob('*')) if p.is_file()]
 buf=io.BytesIO()
 with tarfile.open(fileobj=buf, mode='w:gz') as archive:
     for name in files: archive.add(root/name,arcname=name,recursive=False)
 payload=buf.getvalue(); checksum=hashlib.sha256(payload).hexdigest()
 header='''#!/usr/bin/env bash
-# Remi Media V1.1 standalone installer (embedded release archive).
+# Remi Media V1.2 standalone installer (embedded release archive).
 set -euo pipefail
 if [[ -f "$(dirname -- "${BASH_SOURCE[0]}")/app.py" && -f "$(dirname -- "${BASH_SOURCE[0]}")/install-local.sh" ]]; then
   exec bash "$(dirname -- "${BASH_SOURCE[0]}")/install-local.sh"

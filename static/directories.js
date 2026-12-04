@@ -1,7 +1,7 @@
 (() => {
   const el = id => document.getElementById(id);
   const dlg = el('directory-dialog'), input = el('media-path');
-  let current = '/media', parent = null, sequence = 0, ready = false;
+  let current = '/storage', parent = null, sequence = 0, ready = false;
   const bytes = n => (n / 1073741824).toFixed(2) + ' GB';
   async function browse(path) {
     const seq = ++sequence;
@@ -13,22 +13,22 @@
       const d = await r.json(); if (seq !== sequence) return;
       current = d.path; parent = d.parent;
       el('directory-host').textContent = 'VPS 路径：' + d.host_path + '（容器：' + d.path + '）';
-      el('directory-space').textContent = '剩余 ' + bytes(d.free_bytes) + ' / ' + bytes(d.total_bytes);
+      el('directory-space').textContent = d.virtual ? '请选择磁盘' : '剩余 ' + bytes(d.free_bytes) + ' / ' + bytes(d.total_bytes);
       el('browse-up').disabled = !parent;
       for (const folder of d.directories) {
         const b = document.createElement('button'); b.type = 'button'; b.className = 'secondary folder';
-        b.textContent = '▸  ' + folder.name; b.addEventListener('click', () => browse(folder.path)); el('directory-list').append(b);
+        b.textContent = '▸  ' + folder.name + (folder.total_bytes ? '　剩余 ' + bytes(folder.free_bytes) + ' / ' + bytes(folder.total_bytes) : ''); b.addEventListener('click', () => browse(folder.path)); el('directory-list').append(b);
       }
       if (!d.directories.length) el('directory-list').textContent = '暂无子目录';
       if (d.truncated) el('directory-error').textContent = '仅显示前 1000 个子目录；可手动输入完整路径。';
-      ready = true; el('browse-select').disabled = false;
+      ready = !d.virtual; el('browse-select').disabled = !ready;
     } catch (e) {
       if (seq !== sequence) return;
       el('directory-error').textContent = e.message;
-      const b = document.createElement('button'); b.type = 'button'; b.className = 'secondary'; b.textContent = '返回媒体根目录'; b.onclick = () => browse('/media'); el('directory-list').append(b);
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'secondary'; b.textContent = '返回磁盘列表'; b.onclick = () => browse('/storage'); el('directory-list').append(b);
     }
   }
-  el('browse-open').onclick = () => { el('new-folder').value = ''; dlg.showModal(); browse(input.value || '/media'); };
+  el('browse-open').onclick = () => { el('new-folder').value = ''; dlg.showModal(); browse('/storage'); };
   el('browse-close').onclick = () => dlg.close();
   el('browse-up').onclick = () => { if (parent) browse(parent); };
   el('browse-select').onclick = () => {

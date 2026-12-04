@@ -15,6 +15,7 @@ BASE=Path(__file__).parent
 DB=ROOT/'media.sqlite3'
 MEDIA_ROOT=Path('/media')
 HOST_MEDIA_ROOT=os.environ.get('HOST_MEDIA_ROOT','/media')
+STORAGE_ROOTS={str(MEDIA_ROOT):HOST_MEDIA_ROOT, **json.loads(os.environ.get('EXTRA_MEDIA_ROOTS','{}'))}
 SECRET=os.environ.get('SESSION_SECRET','')
 if len(SECRET)<32: raise RuntimeError('Set SESSION_SECRET with at least 32 characters')
 ENV=Environment(loader=FileSystemLoader(BASE/'templates'),autoescape=select_autoescape(['html']))
@@ -95,10 +96,11 @@ def feed(s,mode,n):
     return list(unique.values())
 
 def storage_path(value):
-    # Only expose the explicitly mounted media disk; never browse the VPS root.
-    base=MEDIA_ROOT.resolve(); raw=Path(value)
-    if not raw.is_absolute() or not raw.is_relative_to(base) or '..' in raw.parts:
-        raise ValueError('请选择媒体根目录下的路径')
+    raw=Path(value)
+    if not raw.is_absolute() or '..' in raw.parts: raise ValueError('请选择已挂载的媒体目录')
+    base=next((Path(root) for root in STORAGE_ROOTS if raw.is_relative_to(Path(root))),None)
+    if base is None or not base.is_dir() or base.is_symlink() or base.resolve()!=base:
+        raise ValueError('媒体磁盘未挂载或目录无效')
     cur=base
     for part in raw.relative_to(base).parts:
         cur=cur/part
@@ -118,7 +120,8 @@ def archive_dir(s,now=None):
     return p
 
 def host_display(p):
-    return str(Path(HOST_MEDIA_ROOT)/p.relative_to(MEDIA_ROOT.resolve()))
+    base=next(Path(root) for root in STORAGE_ROOTS if p.is_relative_to(Path(root)))
+    return str(Path(STORAGE_ROOTS[str(base)])/p.relative_to(base))
 
 
 def download(row,s):
@@ -307,9 +310,10 @@ def watch(req:Request,mid:int):
 def video(req:Request,mid:int):
     require(req)
     with db() as c: row=c.execute("SELECT path FROM media WHERE id=? AND download_state='done'",(mid,)).fetchone()
-    if not row or not Path(row['path']).is_file(): raise HTTPException(404)
-    p=Path(row['path']).resolve()
-    if not p.is_relative_to(MEDIA_ROOT.resolve()): raise HTTPException(403)
+    if not row or not row['path']: raise HTTPException(404)
+    try: p=storage_path(row['path'])
+    except (ValueError,OSError): raise HTTPException(403)
+    if not p.is_file(): raise HTTPException(404)
     return FileResponse(p,media_type='video/mp4')
 @app.get('/admin')
 def admin(req:Request):
@@ -319,9 +323,17 @@ def admin(req:Request):
         rows=c.execute('SELECT * FROM media ORDER BY id DESC LIMIT 100').fetchall(); jobs=c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 30').fetchall(); counts=[c.execute('SELECT count(*) FROM media '+where).fetchone()[0] for where in ['',"WHERE download_state='done'","WHERE upload_state='done'","WHERE download_state='failed' OR upload_state IN ('failed','unknown')"]]
     return render(req,'admin.html',s=s,rows=rows,jobs=jobs,counts=counts,msg=req.query_params.get('msg',''))
 @app.get('/api/storage/directories')
-def storage_directories(req:Request,path:str='/media'):
+def storage_directories(req:Request,path:str='/storage'):
     require(req,True)
     try:
+        if path=='/storage':
+            disks=[]
+            for root,host in STORAGE_ROOTS.items():
+                try:
+                    p=storage_path(root); usage=shutil.disk_usage(p)
+                    disks.append({'name':host,'path':root,'free_bytes':usage.free,'total_bytes':usage.total})
+                except (OSError,ValueError): continue
+            return {'path':'/storage','host_path':'已挂载的媒体磁盘','parent':None,'directories':disks,'truncated':False,'free_bytes':0,'total_bytes':0,'virtual':True}
         p=storage_path(path)
         if not p.is_dir(): raise ValueError('目录不存在')
         children=[]
@@ -330,7 +342,7 @@ def storage_directories(req:Request,path:str='/media'):
             children.append({'name':child.name,'path':str(child)})
         children.sort(key=lambda x:x['name'].casefold())
         usage=shutil.disk_usage(p)
-        return {'path':str(p),'host_path':host_display(p),'parent':str(p.parent) if p!=MEDIA_ROOT.resolve() else None,'directories':children[:1000],'truncated':len(children)>1000,'free_bytes':usage.free,'total_bytes':usage.total}
+        return {'path':str(p),'host_path':host_display(p),'parent':'/storage' if str(p) in STORAGE_ROOTS else str(p.parent),'directories':children[:1000],'truncated':len(children)>1000,'free_bytes':usage.free,'total_bytes':usage.total}
     except (OSError,ValueError) as e:
         raise HTTPException(400,safe_error(e))
 

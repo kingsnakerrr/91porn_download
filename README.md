@@ -1,4 +1,4 @@
-# 惹咪之北91影视 · V1.1
+# 惹咪之北91影视 · V1.2
 
 私有影视管理系统，适用于拥有下载和再分发权利的媒体。此版本使用授权 JSON 清单，不包含 91porn 专用解析器、付费或登录绕过功能，也没有连接该网站验证。首次启动时所有自动采集与上传开关关闭。
 
@@ -6,49 +6,16 @@
 
 需要 Linux、Docker Engine、Docker Compose v2、openssl、curl 和常见 GNU 命令。首次安装将生成随机管理员 `admin` 和观看账号 `viewer` 密码，保留现有安装的 `.env`、数据库和媒体文件。解压源码可执行 `bash install.sh`。
 
-### 1. 首次安装 Docker（Debian / Ubuntu）
-
-在全新测试 VPS 上，以 root 执行以下命令；已有 Docker 的服务器请勿重复运行安装脚本。生产环境建议使用 [Docker 官方软件仓库安装指南](https://docs.docker.com/engine/install/)。
-
-```bash
-apt-get update
-apt-get install -y curl ca-certificates openssl
-curl -fsSL https://get.docker.com -o get-docker.sh
-# Review the downloaded script before running it.
-sh get-docker.sh
-systemctl enable --now docker
-docker --version
-docker compose version
-docker info
-```
-
-如果 Docker 已安装但 `docker compose version` 报错，且已配置 Docker 官方 apt 软件源，可执行 `apt-get install -y docker-compose-plugin`。若 `docker info` 报错，检查 Docker 服务及 VPS 是否支持容器运行。
-
-### 2. 一键安装 / 升级
-
-确认 Docker 和 Compose 均可用后，公开仓库可使用：
+将本项目发布至 GitHub 后，可以直接执行（仓库需公开）：
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/kingsnakerrr/91porn_download/main/install.sh)
 ```
 
-远程脚本内嵌本版本源码和校验值，默认安装到 `/opt/remi-media`，不需要二次克隆。建议先下载、检查再执行，这种方式也能避免脚本提前退出导致 curl 管道报错：
+远程脚本内嵌本版本源码和校验值，默认安装到 `/opt/remi-media`，不需要二次克隆。先查看脚本再执行。私有仓库需要在 VPS 上安装并登录 `gh`，例如：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kingsnakerrr/91porn_download/main/install.sh -o remi-install.sh
-# Review remi-install.sh before execution.
-bash remi-install.sh
-```
-
-### 常见安装报错
-
-- `Install Docker Engine and Docker Compose v2 first.`：缺少 Docker 或 Compose v2，请完成第 1 步。
-- `curl: (23) Failure writing output to destination`：在上述错误之后出现时，通常是脚本提前退出，curl 无法继续写入。请使用先下载再执行的方式排查。
-
-私有仓库需要在 VPS 上安装并登录 `gh`，例如：
-
-```bash
-bash <(gh api -H 'Accept: application/vnd.github.raw+json' 'repos/kingsnakerrr/91porn_download/contents/install.sh?ref=main')
+bash <(gh api -H 'Accept: application/vnd.github.raw+json' repos/kingsnakerrr/91porn_download/contents/install.sh?ref=main)
 ```
 
 首次安装可指定媒体磁盘目录：
@@ -59,19 +26,39 @@ REMI_MEDIA_ROOT=/mnt/disk/media bash <(curl -fsSL https://raw.githubusercontent.
 
 已有安装若不在默认目录，指定 `REMI_INSTALL_DIR=/实际/安装目录` 后执行远程脚本。升级前先备份数据库和媒体文件；原 `.env` 中的媒体挂载优先，不会被 `REMI_MEDIA_ROOT` 覆盖。远程脚本只覆盖本项目源码和配置模板，不覆盖 `.env`、`data/` 或媒体目录。源码修改后若要重新发布内嵌安装包，执行 `python3 build-installer.py`。
 
-默认只监听 VPS 的 127.0.0.1:8091。推荐从本机建立 SSH 隧道：
+## Web 访问方式（V1.2）
+
+首次安装默认监听 `0.0.0.0:8091`，允许 IPv4 远程连接；升级时默认保留原 `.env` 的监听设置。明确指定模式可修改旧安装：
+
+```bash
+REMI_ACCESS_MODE=public bash <(curl -fsSL https://raw.githubusercontent.com/kingsnakerrr/91porn_download/main/install.sh)
+```
+
+`public`：监听所有 IPv4 接口，HTTP 测试地址 `http://VPS公网IP:8091`。必须检查服务商安全组和防火墙，公网 HTTP 不加密，不建议在公网直接登录。推荐限制访问来源并配置 HTTPS。
+
+`local`：仅监听 127.0.0.1，可通过 SSH 隧道安全访问：
 
 ```bash
 ssh -N -L 8091:127.0.0.1:8091 root@YOUR_VPS_IP
 ```
 
-然后打开 http://127.0.0.1:8091。后台 `/admin`，播放库 `/library`。两个入口均需登录，管理员可以访问播放库。若使用域名，配置 HTTPS 反代后将 `.env` 的 `COOKIE_SECURE=1`，再执行 `docker compose up -d`。不建议通过明文公网 HTTP 登录。反代应设置合理的请求体/超时限制，应用默认使用单个 worker。
+`proxy`：仅监听 127.0.0.1，启用 Secure Cookie；须先配置宿主机 HTTPS 反向代理，将域名 443 端口转发到 `http://127.0.0.1:8091`。本脚本不会自动签发证书、修改 DNS 或占用 80/443。配置完成后通过 `https://你的域名` 登录。后台 `/admin`，播放库 `/library`。
+
+如果公网 IP 可以访问但域名不能，检查浏览器是否强制 HTTPS、DNS A/AAAA 记录以及 CDN 代理端口限制。Cloudflare 普通 HTTP/HTTPS 代理不支持 8091；域名使用标准 HTTPS 443 反向代理即可避免此限制。不要关闭全站 HSTS 来解决单个应用的访问问题。
+
+检查容器和本地 HTTP：
+
+```bash
+cd /opt/remi-media
+docker compose ps
+curl -v --max-time 10 http://127.0.0.1:8091/
+```
 
 ## 本地存储与日期归档
 
 默认媒体根目录为安装目录下的 `media`。首次安装可通过 `REMI_MEDIA_ROOT` 选择独立磁盘路径。Web 后台 → 本地存储 → 浏览目录：可逐级进入目录、查看 VPS 路径及磁盘剩余空间、返回上一级、选择目录或输入新的子目录。选择后点击保存全部设置，新子目录会自动创建。
 
-为避免 Web 后台获得 VPS 整个根文件系统的访问权限，目录浏览仅限 Docker 已挂载的媒体根目录（容器 `/media`），禁止越界、符号链接及普通观看账号访问。若要更换根磁盘，需在 VPS 端修改 `.env` 中 `MEDIA_DIR`，自行迁移或保留原有相对路径并执行 `docker compose up -d`；切勿挂载系统根目录。仅切换同一挂载内的子目录时，不需要重启，旧媒体记录保持原路径。
+V1.2 在安装/升级时自动扫描 `/data`、`/mnt`、`/media`、`/srv` 下受支持的实际数据盘挂载点，并在各磁盘创建专用 `remi-media` 目录。后台浏览目录首先显示磁盘列表、宿主机路径和剩余容量，可切换磁盘并创建子目录。旧 `/media` 挂载及旧文件记录保持不变。新增磁盘先在 VPS 挂载，然后重新运行安装脚本；已登记的磁盘如果未挂载，升级会停止，避免误写系统盘。安装还需要 `python3` 与 `findmnt`（util-linux）。不会将宿主机 `/` 映射到容器。自动识别范围以外的磁盘可先挂载到上述目录之一。升级前备份数据库与配置，避免在任务正在执行时升级。
 
 新下载从开始下载时按配置时区（默认 Asia/Shanghai）自动创建三级目录：
 
@@ -108,9 +95,19 @@ docker compose down
 
 V2 计划支持 Google Drive Shared Drive：建议加入独立的存储接口、远端文件 ID、缓存、Range 播放和凭据管理；当前未实现 Google Drive API，也没有内置 rclone 部署。
 
-## GitHub 项目仓库
+## 上传到个人 GitHub 私有仓库
 
-本项目地址：https://github.com/kingsnakerrr/91porn_download 。更新源码前先备份，避免覆盖已有文件；请不要上传密码、Cookie、数据库或视频文件。
+安装 Git 和 GitHub CLI 后在项目目录运行：
+
+```bash
+gh auth login
+git init -b main
+git add .
+git commit -m "Initial media manager V1"
+gh repo create remi-media --private --source=. --remote=origin --push
+```
+
+已有仓库请使用自己的仓库地址，不要覆盖已有文件。之后可使用上方远程一键安装命令。请不要上传密码、Cookie、数据库或视频文件。
 
 ## 验证范围
 
