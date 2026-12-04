@@ -9,7 +9,7 @@ with tarfile.open(fileobj=buf, mode='w:gz') as archive:
     for name in files: archive.add(root/name,arcname=name,recursive=False)
 payload=buf.getvalue(); checksum=hashlib.sha256(payload).hexdigest()
 header='''#!/usr/bin/env bash
-# Remi Media V1.4 standalone installer (embedded release archive).
+# Remi Media V1.4.1 standalone installer (embedded release archive).
 set -euo pipefail
 if [[ -f "$(dirname -- "${BASH_SOURCE[0]}")/app.py" && -f "$(dirname -- "${BASH_SOURCE[0]}")/install-local.sh" ]]; then
   exec bash "$(dirname -- "${BASH_SOURCE[0]}")/install-local.sh"

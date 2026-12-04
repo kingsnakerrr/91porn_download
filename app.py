@@ -6,7 +6,8 @@ from pathlib import Path
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager, contextmanager
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urljoin
+from html.parser import HTMLParser
 import httpx
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse
@@ -24,7 +25,7 @@ if len(SECRET)<32: raise RuntimeError('Set SESSION_SECRET with at least 32 chara
 ENV=Environment(loader=FileSystemLoader(BASE/'templates'),autoescape=select_autoescape(['html']))
 ENV.filters['source_time']=lambda t: datetime.fromtimestamp(t,ZoneInfo('UTC')).strftime('%Y-%m-%d %H:%M:%S UTC')
 STOP=threading.Event(); WAKE=threading.Event(); LOG=logging.getLogger('media')
-DEFAULTS={'feed_url':'','allowed_hosts':'','enabled':'0','schedule_mode':'home','hour':'04:00','timezone':'Asia/Shanghai','pages':'3','count':'10','media_path':'/media','auto_upload':'0','bot_token':'','channel':'','bot_admins':'','bot_commands':'0','bot_api':'https://api.telegram.org','max_mb':'2048','min_free_mb':'1024','authorized':'0','bot_mode':'external','local_api_id':'','local_api_hash':'','send_mode':'document','feed_cookie':'','feed_cookie_origin':'','cookie_watch':'0','cookie_interval':'60','cookie_notify':'1'}
+DEFAULTS={'source_mode':'json','feed_url':'','allowed_hosts':'','enabled':'0','schedule_mode':'home','hour':'04:00','timezone':'Asia/Shanghai','pages':'3','count':'10','media_path':'/media','auto_upload':'0','bot_token':'','channel':'','bot_admins':'','bot_commands':'0','bot_api':'https://api.telegram.org','max_mb':'2048','min_free_mb':'1024','authorized':'0','bot_mode':'external','local_api_id':'','local_api_hash':'','send_mode':'document','feed_cookie':'','feed_cookie_origin':'','cookie_watch':'0','cookie_interval':'60','cookie_notify':'1'}
 
 LOCAL_API='http://telegram-bot-api:8081'
 LOCAL_CONFIG=Path(os.environ.get('LOCAL_BOT_CONFIG_DIR','/local-bot-config'))
@@ -128,7 +129,7 @@ def source_headers(s,url):
     return {'Cookie':value}
 
 def source_key(s):
-    return hashlib.sha256(json.dumps([s.get(k,'') for k in ('feed_url','allowed_hosts','feed_cookie','feed_cookie_origin','authorized')],ensure_ascii=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([s.get(k,'') for k in ('source_mode','feed_url','allowed_hosts','feed_cookie','feed_cookie_origin','authorized')],ensure_ascii=True).encode()).hexdigest()
 
 def source_state(s):
     try: state=json.loads(s.get('source_state','{}'))
@@ -170,9 +171,57 @@ def parse_feed_response(r,s):
         checked_url(str(item['url']),s)
     return batch
 
-def fetch_feed_page(client,s,page,sort):
-    if s['authorized']!='1' or not s['feed_url']: raise ValueError('请先配置拥有下载和再分发授权的媒体清单')
+class AdvertisedFeedParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.links=[]
+    def handle_starttag(self,tag,attrs):
+        if tag!='link': return
+        a=dict(attrs)
+        if 'alternate' in (a.get('rel') or '').lower().split() and (a.get('type') or '').split(';')[0].strip().lower()=='application/json' and a.get('href'):
+            self.links.append(a['href'])
+
+def resolve_feed_url(client,s):
+    if s['authorized']!='1' or not s['feed_url']:
+        raise ValueError('请先配置拥有下载和再分发授权的媒体来源')
     url=checked_url(s['feed_url'],s)
+    if s.get('source_mode','json')!='auto': return url
+    try:
+        with client.stream('GET',url,headers=source_headers(s,url)) as r:
+            if r.status_code in (401,403):
+                raise SourceAuthError(f'媒体来源 HTTP {r.status_code}：Cookie 可能失效或权限不足')
+            if 300<=r.status_code<400:
+                if any(x in r.headers.get('location','').lower() for x in ('login','signin','sign-in','auth','sso')):
+                    raise SourceAuthError('媒体来源跳转到登录/认证页面，Cookie 可能失效')
+                raise ValueError('媒体来源发生重定向，请直接填写最终授权地址')
+            r.raise_for_status()
+            content_type=r.headers.get('content-type','').split(';')[0].strip().lower()
+            if content_type=='application/json' or content_type.endswith('+json'): return url
+            if content_type not in ('text/html','application/xhtml+xml'):
+                raise ValueError('媒体来源未返回网页或 JSON')
+            body=bytearray()
+            for chunk in r.iter_bytes():
+                body.extend(chunk)
+                if len(body)>1048576: raise ValueError('媒体来源页面超过 1 MB，停止接口发现')
+            parser=AdvertisedFeedParser(); parser.feed(body.decode(r.encoding or 'utf-8',errors='replace'))
+        matches=[]
+        for href in parser.links:
+            candidate=urljoin(url,href)
+            try: checked_url(candidate,s)
+            except ValueError: continue
+            if source_origin(candidate)==source_origin(url) and not urlsplit(candidate).fragment and candidate not in matches:
+                matches.append(candidate)
+        if len(matches)!=1:
+            raise ValueError('未发现唯一的同域授权 JSON 接口；请填写正式接口地址。此功能不解析普通视频网页。')
+        return matches[0]
+    except SourceAuthError as e:
+        record_source(s,'auth',str(e)); raise
+    except Exception as e:
+        record_source(s,'error',safe_error(e)); raise
+
+def fetch_feed_page(client,s,page,sort,url=None):
+    if s['authorized']!='1' or not s['feed_url']: raise ValueError('请先配置拥有下载和再分发授权的媒体来源')
+    url=checked_url(url,s) if url else resolve_feed_url(client,s)
     try:
         r=client.get(url,params={'page':page,'sort':sort},headers=source_headers(s,url))
         batch=parse_feed_response(r,s)
@@ -225,11 +274,12 @@ def cookie_worker():
 
 def feed(s,mode,n):
     if s['authorized']!='1' or not s['feed_url']: raise ValueError('请先配置拥有下载和再分发授权的媒体清单')
-    url=checked_url(s['feed_url'],s); items=[]
+    items=[]
     pages=1 if mode in ('home','trending') else min(n,100) if mode=='pages' else int(s['pages'])
     with httpx.Client(timeout=30,follow_redirects=False,trust_env=False) as client:
+        url=resolve_feed_url(client,s)
         for page in range(1,pages+1):
-            batch=fetch_feed_page(client,s,page,'trending' if mode=='trending' else 'latest')
+            batch=fetch_feed_page(client,s,page,'trending' if mode=='trending' else 'latest',url)
             items.extend(batch[:500]);
             if not batch: break
     unique={}
@@ -549,13 +599,14 @@ async def save(req:Request):
         datetime.strptime(s['hour'],'%H:%M'); ZoneInfo(s['timezone']); media_dir(s)
         for k,lo,hi in [('pages',1,100),('count',1,100),('max_mb',1,10000),('min_free_mb',0,1000000)]:
             if not lo<=int(s[k])<=hi: raise ValueError(k+' 超出范围')
+        if s['source_mode'] not in ('json','auto'): raise ValueError('媒体来源模式无效')
         if s['feed_url']: checked_url(s['feed_url'],s)
         if not 5<=int(s['cookie_interval'])<=1440: raise ValueError('Cookie 检测间隔须为 5–1440 分钟')
         if f.get('clear_cookie')=='1': s['feed_cookie']=s['feed_cookie_origin']=''
         elif f.get('source_cookie'):
             value=f['source_cookie'].strip()
             if not value or len(value)>8192 or not all(32<=ord(ch)<127 for ch in value): raise ValueError('Cookie 格式无效，请填写单行 Cookie 请求头值')
-            if not s['feed_url']: raise ValueError('请先填写授权 JSON 清单地址')
+            if not s['feed_url']: raise ValueError('请先填写授权媒体来源地址')
             s['feed_cookie']=COOKIE_CIPHER.encrypt(value.encode('ascii')).decode(); s['feed_cookie_origin']=source_origin(s['feed_url'])
         elif s['feed_cookie'] and source_origin(s['feed_url'])!=s['feed_cookie_origin']:
             raise ValueError('媒体接口域名已变更，请重新填写或清除旧 Cookie')
