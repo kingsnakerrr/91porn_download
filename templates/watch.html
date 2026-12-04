@@ -1,0 +1,1 @@
+{% extends 'base.html' %}{% block body %}<a href="/library">← 返回影视库</a><h1>{{row.title}}</h1><video controls playsinline preload="metadata" src="/video/{{row.id}}"></video><p class="muted">本地播放 · {{row.created}}</p>{% endblock %}

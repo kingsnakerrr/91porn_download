@@ -1,0 +1,15 @@
+services:
+  remi-media:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      HOST_MEDIA_ROOT: "${MEDIA_DIR:-./media}"
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${WEB_PORT:-8091}:8080"
+    volumes:
+      - ./data:/data
+      - "${MEDIA_DIR:-./media}:/media"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
