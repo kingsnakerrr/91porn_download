@@ -3,8 +3,10 @@ from cryptography.fernet import Fernet, InvalidToken
 from hls_selftest import run_selftest
 from collector import (
     CollectorAuthError,
+    check_html_source,
     check_ytdlp_source,
     download_media,
+    fetch_html_items,
     fetch_ytdlp_items,
     validate_media_url,
 )
@@ -33,7 +35,7 @@ if len(SECRET)<32: raise RuntimeError('Set SESSION_SECRET with at least 32 chara
 ENV=Environment(loader=FileSystemLoader(BASE/'templates'),autoescape=select_autoescape(['html']))
 ENV.filters['source_time']=lambda t: datetime.fromtimestamp(t,ZoneInfo('UTC')).strftime('%Y-%m-%d %H:%M:%S UTC')
 STOP=threading.Event(); WAKE=threading.Event(); LOG=logging.getLogger('media')
-DEFAULTS={'source_mode':'json','feed_url':'','allowed_hosts':'','enabled':'0','schedule_mode':'home','hour':'04:00','timezone':'Asia/Shanghai','pages':'3','count':'10','media_path':'/media','auto_upload':'0','bot_token':'','channel':'','bot_admins':'','bot_commands':'0','bot_api':'https://api.telegram.org','max_mb':'2048','min_free_mb':'1024','authorized':'0','bot_mode':'external','local_api_id':'','local_api_hash':'','send_mode':'document','feed_cookie':'','feed_cookie_origin':'','cookie_watch':'0','cookie_interval':'60','cookie_notify':'1','download_engine':'auto','download_referer':'','download_ua':'','download_send_cookie':'0','download_follow_redirects':'1'}
+DEFAULTS={'source_mode':'json','feed_url':'','allowed_hosts':'','enabled':'0','schedule_mode':'home','hour':'04:00','timezone':'Asia/Shanghai','pages':'3','count':'10','media_path':'/media','auto_upload':'0','bot_token':'','channel':'','bot_admins':'','bot_commands':'0','bot_api':'https://api.telegram.org','max_mb':'2048','min_free_mb':'1024','authorized':'0','bot_mode':'external','local_api_id':'','local_api_hash':'','send_mode':'document','feed_cookie':'','feed_cookie_origin':'','cookie_watch':'0','cookie_interval':'60','cookie_notify':'1','download_engine':'auto','download_referer':'','download_ua':'','download_send_cookie':'0','download_follow_redirects':'1','html_link_pattern':''}
 
 LOCAL_API='http://telegram-bot-api:8081'
 LOCAL_CONFIG=Path(os.environ.get('LOCAL_BOT_CONFIG_DIR','/local-bot-config'))
@@ -242,9 +244,9 @@ def fetch_feed_page(client,s,page,sort,url=None):
     return batch
 
 def check_source(s):
-    if s.get('source_mode')=='ytdlp':
+    if s.get('source_mode') in ('ytdlp','html'):
         try:
-            msg=check_ytdlp_source(s,cookie_provider=source_headers)
+            msg=check_ytdlp_source(s,cookie_provider=source_headers) if s['source_mode']=='ytdlp' else check_html_source(s,cookie_provider=source_headers)
         except CollectorAuthError as e:
             record_source(s,'auth',str(e)); raise SourceAuthError(str(e))
         except Exception as e:
@@ -292,14 +294,14 @@ def cookie_worker():
 
 def feed(s,mode,n):
     if s['authorized']!='1' or not s['feed_url']: raise ValueError('请先配置拥有下载和再分发授权的媒体清单')
-    if s.get('source_mode')=='ytdlp':
+    if s.get('source_mode') in ('ytdlp','html'):
         try:
-            items=fetch_ytdlp_items(s,mode,n,cookie_provider=source_headers)
+            items=fetch_ytdlp_items(s,mode,n,cookie_provider=source_headers) if s['source_mode']=='ytdlp' else fetch_html_items(s,mode,n,cookie_provider=source_headers)
         except CollectorAuthError as e:
             record_source(s,'auth',str(e)); raise SourceAuthError(str(e))
         except Exception as e:
             record_source(s,'error',safe_error(e)); raise
-        record_source(s,'ok',f'yt-dlp 采集成功，返回 {len(items)} 条')
+        record_source(s,'ok',f"{'yt-dlp' if s['source_mode']=='ytdlp' else '网页'}采集成功，返回 {len(items)} 条")
         unique={}
         for i in items:
             key=str(i['id']).strip(); title=str(i['title']).strip(); u=str(i['url']).strip()
@@ -629,7 +631,7 @@ def save_settings(req,f):
         datetime.strptime(s['hour'],'%H:%M'); ZoneInfo(s['timezone']); media_dir(s)
         for k,lo,hi in [('pages',1,100),('count',1,100),('max_mb',1,10000),('min_free_mb',0,1000000)]:
             if not lo<=int(s[k])<=hi: raise ValueError(k+' 超出范围')
-        if s['source_mode'] not in ('json','auto','ytdlp'): raise ValueError('媒体来源模式无效')
+        if s['source_mode'] not in ('json','auto','ytdlp','html'): raise ValueError('媒体来源模式无效')
         if s['download_engine'] not in ('auto','direct','hls','ytdlp'): raise ValueError('下载引擎模式无效')
         if s['download_referer']:
             ref=urlsplit(s['download_referer'])
@@ -637,10 +639,10 @@ def save_settings(req,f):
         if s['download_ua'] and (len(s['download_ua'])>512 or any(ord(ch)<32 or ord(ch)>=127 for ch in s['download_ua'])):
             raise ValueError('自定义 User-Agent 必须为单行 ASCII 字符且不超过 512 字符')
         if s['feed_url']:
-            if s['source_mode']=='ytdlp':
+            if s['source_mode'] in ('ytdlp','html'):
                 lines=[x.strip() for x in s['feed_url'].splitlines() if x.strip()]
                 if len(lines)>10: raise ValueError('媒体来源地址最多 10 行')
-                for line in lines: validate_media_url(line,s,allow_empty_whitelist=True)
+                for line in lines: validate_media_url(line.replace('{page}','1'),s,allow_empty_whitelist=True)
                 s['feed_url']='\n'.join(lines)
             else:
                 checked_url(s['feed_url'],s)

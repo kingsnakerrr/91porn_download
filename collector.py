@@ -131,11 +131,26 @@ def build_download_headers(s, url, cookie_provider=None):
     return headers
 
 
-def _ydl_base_opts(s, url, cookie_provider=None):
+class _YdlLogger:
+    def __init__(self):
+        self.errors = []
+
+    def debug(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        if msg:
+            self.errors.append(str(msg).strip())
+
+
+def _ydl_base_opts(s, url, cookie_provider=None, logger=None):
     if yt_dlp is None:
         raise ValueError('yt-dlp 未安装，请重新构建镜像或安装 yt-dlp')
     headers = build_download_headers(s, url, cookie_provider)
-    return {
+    opts = {
         'quiet': True,
         'no_warnings': True,
         'noprogress': True,
@@ -144,6 +159,9 @@ def _ydl_base_opts(s, url, cookie_provider=None):
         'fragment_retries': 5,
         'http_headers': headers,
     }
+    if logger is not None:
+        opts['logger'] = logger
+    return opts
 
 
 def _classify_ytdlp_error(exc):
@@ -175,11 +193,12 @@ def fetch_ytdlp_items(s, mode, n, cookie_provider=None):
     for raw_url in raw_urls[:10]:
         url = validate_media_url(raw_url, s, allow_empty_whitelist=True)
         validate_public_resolution(url)
-        opts = _ydl_base_opts(s, url, cookie_provider)
+        logger = _YdlLogger()
+        opts = _ydl_base_opts(s, url, cookie_provider, logger=logger)
         opts.update({
             'extract_flat': 'in_playlist',
             'playlistend': per_source_limit,
-            'ignoreerrors': True,
+            'ignoreerrors': False,
             'skip_download': True,
         })
         try:
@@ -188,7 +207,8 @@ def fetch_ytdlp_items(s, mode, n, cookie_provider=None):
         except Exception as exc:
             raise _classify_ytdlp_error(exc) from exc
         if not info:
-            raise ValueError('未从该地址解析到任何媒体内容')
+            detail = logger.errors[-1] if logger.errors else '该地址不支持 yt-dlp 列表解析，请尝试切换为「通用网页列表采集」模式'
+            raise ValueError('yt-dlp 未解析到媒体：' + detail[:180])
 
         entries = info.get('entries')
         if entries is None:
@@ -209,6 +229,195 @@ def fetch_ytdlp_items(s, mode, n, cookie_provider=None):
             if len(items) >= 500:
                 break
     return items
+
+
+class _AnchorParser:
+    """Lightweight HTML link & media extractor using stdlib html.parser."""
+    def __init__(self):
+        from html.parser import HTMLParser
+
+        class _P(HTMLParser):
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self.anchors = []
+                self.media_srcs = []
+                self.title = ''
+                self._in_a = False
+                self._cur_href = ''
+                self._cur_title = ''
+                self._cur_text = []
+                self._in_title = False
+                self._title_parts = []
+
+            def handle_starttag(self, tag, attrs):
+                a = dict(attrs)
+                if tag == 'a' and a.get('href'):
+                    self._in_a = True
+                    self._cur_href = a['href'].strip()
+                    self._cur_title = (a.get('title') or '').strip()
+                    self._cur_text = []
+                elif tag == 'img' and self._in_a and not self._cur_title:
+                    alt = (a.get('alt') or a.get('title') or '').strip()
+                    if alt:
+                        self._cur_title = alt
+                elif tag in ('video', 'source') and a.get('src'):
+                    self.media_srcs.append(a['src'].strip())
+                elif tag == 'title':
+                    self._in_title = True
+
+            def handle_data(self, data):
+                if self._in_a:
+                    self._cur_text.append(data)
+                if self._in_title:
+                    self._title_parts.append(data)
+
+            def handle_endtag(self, tag):
+                if tag == 'a' and self._in_a:
+                    text = ' '.join(''.join(self._cur_text).split()).strip()
+                    label = self._cur_title or text
+                    self.anchors.append((self._cur_href, label))
+                    self._in_a = False
+                    self._cur_href = ''
+                    self._cur_title = ''
+                    self._cur_text = []
+                elif tag == 'title' and self._in_title:
+                    self.title = ' '.join(''.join(self._title_parts).split()).strip()
+                    self._in_title = False
+
+        self._p = _P()
+
+    def parse(self, html_text):
+        self._p.feed(html_text)
+        return self._p.anchors, self._p.media_srcs, self._p.title
+
+
+def _match_link_pattern(url, pattern):
+    if not pattern:
+        return True
+    try:
+        return re.search(pattern, url, re.IGNORECASE) is not None
+    except re.error:
+        return pattern.lower() in url.lower()
+
+
+def _page_url_for(template_url, page):
+    if '{page}' in template_url:
+        return template_url.replace('{page}', str(page))
+    if page <= 1:
+        return template_url
+    sep = '&' if '?' in template_url else '?'
+    return f'{template_url}{sep}page={page}'
+
+
+def _fetch_html_document(client, url, s, cookie_provider=None):
+    headers = build_download_headers(s, url, cookie_provider)
+    # For list/detail HTML fetches, always include same-origin cookie if configured.
+    if cookie_provider:
+        headers.update(cookie_provider(s, url))
+    r = client.get(url, headers=headers)
+    if r.status_code in (401, 403):
+        raise CollectorAuthError(f'网页请求 HTTP {r.status_code}：需要有效 Cookie 或站点拒绝访问')
+    if 300 <= r.status_code < 400:
+        loc = r.headers.get('location', '').lower()
+        if any(x in loc for x in ('login', 'signin', 'sign-in', 'auth')):
+            raise CollectorAuthError('网页跳转到登录页面，Cookie 可能失效')
+    r.raise_for_status()
+    text = r.text
+    low = text[:4000].lower()
+    if any(k in low for k in ('cf-turnstile', 'just a moment...', 'attention required! | cloudflare', 'g-recaptcha', 'h-captcha')):
+        raise ValueError('目标网页触发了人机验证/反爬拦截，无法自动采集')
+    return text, str(r.url)
+
+
+def extract_media_from_html(html_text, page_url):
+    """Extract direct .m3u8 / .mp4 media URLs and page title from a video detail page."""
+    _, media_srcs, page_title = _AnchorParser().parse(html_text)
+    candidates = []
+    for src in media_srcs:
+        if src and not src.startswith(('data:', 'blob:', 'javascript:')):
+            candidates.append(urljoin(page_url, src))
+    # Also scan explicit https://...m3u8 or .mp4 URLs embedded in player config/scripts.
+    for m in re.finditer(r'''https?://[^\s"'<>\\]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>\\]*)?''', html_text, re.IGNORECASE):
+        u = m.group(0).replace('\\/', '/')
+        if u not in candidates:
+            candidates.append(u)
+    # Prefer m3u8 or mp4 candidates.
+    m3u8_first = [u for u in candidates if is_hls_url(u)]
+    mp4_next = [u for u in candidates if u not in m3u8_first and '.mp4' in urlsplit(u).path.lower()]
+    rest = [u for u in candidates if u not in m3u8_first and u not in mp4_next]
+    ordered = m3u8_first + mp4_next + rest
+    return (ordered[0] if ordered else None), page_title
+
+
+def fetch_html_items(s, mode, n, cookie_provider=None):
+    """Collect video links and titles from an HTML list page (with optional {page} & regex filter)."""
+    if s.get('authorized') != '1' or not s.get('feed_url', '').strip():
+        raise ValueError('请先配置拥有下载和再分发授权的媒体来源')
+    raw_urls = [line.strip() for line in s['feed_url'].splitlines() if line.strip()]
+    if not raw_urls:
+        raise ValueError('请先填写媒体来源地址')
+    pattern = s.get('html_link_pattern', '').strip()
+    pages = 1 if mode in ('home', 'trending') else min(int(n), 100) if mode == 'pages' else int(s.get('pages', '3'))
+    follow = s.get('download_follow_redirects', '1') == '1'
+
+    items = []
+    seen_urls = set()
+    with httpx.Client(timeout=30, follow_redirects=follow, max_redirects=5, trust_env=False) as client:
+        for base_template in raw_urls[:5]:
+            for page in range(1, pages + 1):
+                page_url = _page_url_for(base_template, page)
+                validate_media_url(page_url, s, allow_empty_whitelist=True)
+                validate_public_resolution(page_url)
+                html_text, final_url = _fetch_html_document(client, page_url, s, cookie_provider)
+                anchors, media_srcs, page_title = _AnchorParser().parse(html_text)
+                page_added = 0
+
+                # Collect matching anchor links
+                for href, label in anchors:
+                    if not href or href.startswith(('#', 'javascript:', 'mailto:', 'tel:')):
+                        continue
+                    abs_url = urljoin(final_url, href).split('#')[0]
+                    if not abs_url.startswith(('http://', 'https://')) or abs_url in seen_urls:
+                        continue
+                    if pattern:
+                        if not _match_link_pattern(abs_url, pattern):
+                            continue
+                    else:
+                        # Heuristic for common video detail/stream links when no pattern is specified
+                        low = abs_url.lower()
+                        if not any(k in low for k in ('video', 'watch', 'play', 'viewkey', 'v.php', '.mp4', '.m3u8', '/v/', '/av/', '/vod/')):
+                            continue
+                    seen_urls.add(abs_url)
+                    title = (label or '').strip()
+                    if not title or len(title) < 2:
+                        title = abs_url
+                    entry_id = hashlib.sha256(abs_url.encode()).hexdigest()[:24]
+                    items.append({'id': entry_id, 'title': title[:500], 'url': abs_url, 'source_root': base_template})
+                    page_added += 1
+                    if len(items) >= 500:
+                        return items
+
+                # Also collect direct <video>/<source> if present on the page itself
+                if not items and media_srcs:
+                    for src in media_srcs:
+                        abs_url = urljoin(final_url, src)
+                        if abs_url.startswith(('http://', 'https://')) and abs_url not in seen_urls:
+                            seen_urls.add(abs_url)
+                            entry_id = hashlib.sha256(abs_url.encode()).hexdigest()[:24]
+                            items.append({'id': entry_id, 'title': (page_title or abs_url)[:500], 'url': abs_url, 'source_root': base_template})
+                            page_added += 1
+                if page_added == 0:
+                    break
+    return items
+
+
+def check_html_source(s, cookie_provider=None):
+    """Test HTML list page collection and return a concise summary."""
+    items = fetch_html_items(s, 'home', 5, cookie_provider=cookie_provider)
+    if not items:
+        raise ValueError('网页可访问，但未匹配到视频链接；请填写「详情页链接匹配规则」（如 view_video 或 /video/）')
+    first_title = items[0]['title'][:60]
+    return f'网页采集测试成功：第 1 页匹配到 {len(items)} 条链接，首条「{first_title}」（未下载）'
 
 
 def check_ytdlp_source(s, cookie_provider=None):
@@ -501,6 +710,32 @@ def download_media(row, s, dest_dir, cookie_provider=None, stop_event=None):
                 return temp_mp4, digest, None
             if hint == 'html':
                 temp_part.unlink(missing_ok=True)
+                follow = s.get('download_follow_redirects', '1') == '1'
+                try:
+                    with httpx.Client(timeout=30, follow_redirects=follow, max_redirects=5, trust_env=False) as client:
+                        html_text, final_page_url = _fetch_html_document(client, url, s, cookie_provider)
+                    media_url, page_title = extract_media_from_html(html_text, final_page_url)
+                    if media_url:
+                        media_url = validate_media_url(media_url, s, allow_empty_whitelist=True)
+                        validate_public_resolution(media_url)
+                        media_headers = build_download_headers(s, media_url, cookie_provider)
+                        if 'Referer' not in media_headers:
+                            media_headers['Referer'] = final_page_url
+                        if is_hls_url(media_url):
+                            digest = _download_hls_ffmpeg(media_url, temp_mp4, media_headers, lim, free, dest_dir, stop_event)
+                            return temp_mp4, digest, (page_title or None)
+                        digest, sub_hint = _download_direct(media_url, temp_part, media_headers, s, lim, free, dest_dir, stop_event)
+                        if sub_hint == 'hls':
+                            temp_part.unlink(missing_ok=True)
+                            digest = _download_hls_ffmpeg(media_url, temp_mp4, media_headers, lim, free, dest_dir, stop_event)
+                            return temp_mp4, digest, (page_title or None)
+                        if not sub_hint:
+                            return temp_part, digest, (page_title or None)
+                except CollectorAuthError:
+                    raise
+                except Exception:
+                    temp_part.unlink(missing_ok=True)
+                    temp_mp4.unlink(missing_ok=True)
                 return _download_ytdlp(url, dest_dir, row['source_key'], s, lim, free, cookie_provider, stop_event)
             return temp_part, digest, None
         except Exception as direct_exc:

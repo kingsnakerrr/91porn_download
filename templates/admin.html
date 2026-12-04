@@ -57,10 +57,14 @@
         <option value="json" {% if s.source_mode=="json" %}selected{% endif %}>手动填写授权 JSON 接口</option>
         <option value="auto" {% if s.source_mode=="auto" %}selected{% endif %}>自动发现网站声明的 JSON 接口</option>
         <option value="ytdlp" {% if s.source_mode=="ytdlp" %}selected{% endif %}>yt-dlp 通用解析采集</option>
+        <option value="html" {% if s.source_mode=="html" %}selected{% endif %}>通用网页列表采集（HTML 链接 + 自动提取视频流）</option>
       </select>
     </label>
-    <label>媒体来源地址（yt-dlp 模式可填多行，最多 10 行）
-      <textarea name="feed_url" rows="2" placeholder="https://your-domain.example/">{{s.feed_url}}</textarea>
+    <label>媒体来源地址（支持 {page} 翻页占位符，网页/yt-dlp 模式可填多行）
+      <textarea name="feed_url" rows="2" placeholder="https://your-domain.example/list?page={page}">{{s.feed_url}}</textarea>
+    </label>
+    <label>详情页链接匹配规则（仅网页列表模式可选，关键字或正则，留空自动识别）
+      <input name="html_link_pattern" value="{{s.html_link_pattern}}" placeholder="例如：/video/ 或 view_video">
     </label>
     <label>授权域名白名单（逗号分隔；支持子域，yt-dlp 模式可留空）
       <input name="allowed_hosts" value="{{s.allowed_hosts}}" placeholder="example.com, cdn.example.com">
