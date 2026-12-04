@@ -2,14 +2,14 @@
 import base64, hashlib, io, tarfile
 from pathlib import Path
 root=Path(__file__).resolve().parent
-files=['app.py','hls_selftest.py','compose.yaml','Dockerfile','requirements.txt','install-local.sh','README.md','example-feed.json','.gitignore','.dockerignore','build-installer.py','storage-setup.py','local-bot-supervisor.sh']
-files += [str(p.relative_to(root)) for d in ('static','templates') for p in sorted((root/d).glob('*')) if p.is_file()]
+files=['app.py','hls_selftest.py','collector.py','compose.yaml','Dockerfile','requirements.txt','install-local.sh','README.md','example-feed.json','.gitignore','.dockerignore','build-installer.py','storage-setup.py','local-bot-supervisor.sh']
+files += [p.relative_to(root).as_posix() for d in ('static','templates') for p in sorted((root/d).glob('*')) if p.is_file()]
 buf=io.BytesIO()
 with tarfile.open(fileobj=buf, mode='w:gz') as archive:
     for name in files: archive.add(root/name,arcname=name,recursive=False)
 payload=buf.getvalue(); checksum=hashlib.sha256(payload).hexdigest()
 header='''#!/usr/bin/env bash
-# Remi Media V1.5 standalone installer (embedded release archive).
+# Remi Media V1.6 standalone installer (embedded release archive).
 set -euo pipefail
 if [[ -f "$(dirname -- "${BASH_SOURCE[0]}")/app.py" && -f "$(dirname -- "${BASH_SOURCE[0]}")/install-local.sh" ]]; then
   exec bash "$(dirname -- "${BASH_SOURCE[0]}")/install-local.sh"
@@ -35,5 +35,5 @@ cp -a "$STAGE/src/." "$DEST/"
 cd "$DEST"
 bash install-local.sh
 '''
-(root/'install.sh').write_text(header+base64.encodebytes(payload).decode()+footer)
+(root/'install.sh').write_text(header+base64.encodebytes(payload).decode()+footer,encoding='utf-8',newline='\n')
 (root/'install.sh').chmod(0o755)

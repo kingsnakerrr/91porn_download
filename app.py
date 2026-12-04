@@ -1,6 +1,13 @@
 import base64
 from cryptography.fernet import Fernet, InvalidToken
 from hls_selftest import run_selftest
+from collector import (
+    CollectorAuthError,
+    check_ytdlp_source,
+    download_media,
+    fetch_ytdlp_items,
+    validate_media_url,
+)
 import os, sqlite3, secrets, hashlib, hmac, json, time, threading, random, shutil, logging, re, socket
 from starlette.concurrency import run_in_threadpool
 from pathlib import Path
@@ -26,7 +33,7 @@ if len(SECRET)<32: raise RuntimeError('Set SESSION_SECRET with at least 32 chara
 ENV=Environment(loader=FileSystemLoader(BASE/'templates'),autoescape=select_autoescape(['html']))
 ENV.filters['source_time']=lambda t: datetime.fromtimestamp(t,ZoneInfo('UTC')).strftime('%Y-%m-%d %H:%M:%S UTC')
 STOP=threading.Event(); WAKE=threading.Event(); LOG=logging.getLogger('media')
-DEFAULTS={'source_mode':'json','feed_url':'','allowed_hosts':'','enabled':'0','schedule_mode':'home','hour':'04:00','timezone':'Asia/Shanghai','pages':'3','count':'10','media_path':'/media','auto_upload':'0','bot_token':'','channel':'','bot_admins':'','bot_commands':'0','bot_api':'https://api.telegram.org','max_mb':'2048','min_free_mb':'1024','authorized':'0','bot_mode':'external','local_api_id':'','local_api_hash':'','send_mode':'document','feed_cookie':'','feed_cookie_origin':'','cookie_watch':'0','cookie_interval':'60','cookie_notify':'1'}
+DEFAULTS={'source_mode':'json','feed_url':'','allowed_hosts':'','enabled':'0','schedule_mode':'home','hour':'04:00','timezone':'Asia/Shanghai','pages':'3','count':'10','media_path':'/media','auto_upload':'0','bot_token':'','channel':'','bot_admins':'','bot_commands':'0','bot_api':'https://api.telegram.org','max_mb':'2048','min_free_mb':'1024','authorized':'0','bot_mode':'external','local_api_id':'','local_api_hash':'','send_mode':'document','feed_cookie':'','feed_cookie_origin':'','cookie_watch':'0','cookie_interval':'60','cookie_notify':'1','download_engine':'auto','download_referer':'','download_ua':'','download_send_cookie':'0','download_follow_redirects':'1'}
 
 LOCAL_API='http://telegram-bot-api:8081'
 LOCAL_CONFIG=Path(os.environ.get('LOCAL_BOT_CONFIG_DIR','/local-bot-config'))
@@ -119,8 +126,9 @@ def checked_url(url,s):
     return url
 
 def source_origin(url):
-    u=urlsplit(url)
-    return f'https://{u.hostname}' if u.scheme=='https' and u.hostname and u.port in (None,443) else ''
+    first=next((x.strip() for x in str(url or '').splitlines() if x.strip()),'')
+    u=urlsplit(first)
+    return f'{u.scheme}://{u.hostname}' if u.scheme in ('https','http') and u.hostname and u.port in (None,80,443) else ''
 
 def source_headers(s,url):
     if not s.get('feed_cookie') or source_origin(url)!=s.get('feed_cookie_origin'):
@@ -234,6 +242,15 @@ def fetch_feed_page(client,s,page,sort,url=None):
     return batch
 
 def check_source(s):
+    if s.get('source_mode')=='ytdlp':
+        try:
+            msg=check_ytdlp_source(s,cookie_provider=source_headers)
+        except CollectorAuthError as e:
+            record_source(s,'auth',str(e)); raise SourceAuthError(str(e))
+        except Exception as e:
+            record_source(s,'error',safe_error(e)); raise
+        record_source(s,'ok',msg)
+        return msg
     with httpx.Client(timeout=20,follow_redirects=False,trust_env=False) as client:
         batch=fetch_feed_page(client,s,1,'latest')
     return f'媒体接口测试成功：第 1 页返回 {len(batch)} 条记录（未下载）'
@@ -275,6 +292,26 @@ def cookie_worker():
 
 def feed(s,mode,n):
     if s['authorized']!='1' or not s['feed_url']: raise ValueError('请先配置拥有下载和再分发授权的媒体清单')
+    if s.get('source_mode')=='ytdlp':
+        try:
+            items=fetch_ytdlp_items(s,mode,n,cookie_provider=source_headers)
+        except CollectorAuthError as e:
+            record_source(s,'auth',str(e)); raise SourceAuthError(str(e))
+        except Exception as e:
+            record_source(s,'error',safe_error(e)); raise
+        record_source(s,'ok',f'yt-dlp 采集成功，返回 {len(items)} 条')
+        unique={}
+        for i in items:
+            key=str(i['id']).strip(); title=str(i['title']).strip(); u=str(i['url']).strip()
+            root_u=str(i.get('source_root') or s['feed_url']).strip()
+            if not key or not title or not u or len(key)>500: continue
+            source=hashlib.sha256((root_u+'\n'+key).encode()).hexdigest()
+            unique[source]=(source,title[:500],u)
+        with db() as c: existing={r[0] for r in c.execute('SELECT source_key FROM media')}
+        if mode in ('random','trending'):
+            fresh=[v for k,v in unique.items() if k not in existing]
+            return random.sample(fresh,min(n,len(fresh))) if mode=='random' else fresh[:n]
+        return list(unique.values())
     items=[]
     pages=1 if mode in ('home','trending') else min(n,100) if mode=='pages' else int(s['pages'])
     with httpx.Client(timeout=30,follow_redirects=False,trust_env=False) as client:
@@ -327,32 +364,20 @@ def host_display(p):
 def download(row,s):
     if row['download_state']=='done': return
     if s['authorized']!='1': raise ValueError('未确认媒体授权')
-    p=archive_dir(s); lim=int(s['max_mb'])*1024**2; free=int(s['min_free_mb'])*1024**2
-    temp=p/(row['source_key']+'.part'); final=p/(row['source_key']+'.mp4')
+    p=archive_dir(s)
+    final=p/(row['source_key']+'.mp4')
     with db() as c: c.execute("UPDATE media SET download_state='downloading',error='' WHERE id=?",(row['id'],))
+    temp_file=None
     try:
-        h=hashlib.sha256(); total=0
-        with httpx.Client(timeout=httpx.Timeout(60,connect=15),follow_redirects=False,trust_env=False) as client:
-            with client.stream('GET',checked_url(row['url'],s)) as r:
-                r.raise_for_status(); typ=r.headers.get('content-type','').split(';')[0].lower()
-                if typ not in ('video/mp4','application/octet-stream'): raise ValueError('仅支持直接 MP4 文件')
-                if int(r.headers.get('content-length','0'))>lim: raise ValueError('超出下载大小限制')
-                with temp.open('wb') as f:
-                    for chunk in r.iter_bytes(1024*1024):
-                        total+=len(chunk)
-                        if total>lim or shutil.disk_usage(p).free-len(chunk)<free: raise ValueError('文件超限或磁盘剩余不足')
-                        h.update(chunk); f.write(chunk)
-        if total<12: raise ValueError('文件为空或无效')
-        with temp.open('rb') as f:
-            if f.read(12)[4:8]!=b'ftyp': raise ValueError('非标准 MP4 文件')
-        digest=h.hexdigest()
+        temp_file,digest,resolved_title=download_media(row,s,p,cookie_provider=source_headers,stop_event=STOP)
         with db() as c: duplicate=c.execute("SELECT path FROM media WHERE sha256=? AND download_state='done' LIMIT 1",(digest,)).fetchone()
-        if duplicate and Path(duplicate['path']).is_file(): temp.unlink(); final=Path(duplicate['path'])
-        else: duplicate=None; temp.replace(final)
+        if duplicate and Path(duplicate['path']).is_file(): temp_file.unlink(missing_ok=True); final=Path(duplicate['path'])
+        else: duplicate=None; temp_file.replace(final)
+        new_title=resolved_title if (resolved_title and row['title'].startswith(('http://','https://'))) else row['title']
         with db() as c:
-            c.execute("UPDATE media SET path=?,sha256=?,download_state='done',upload_state=?,error='' WHERE id=?",(str(final),digest,'duplicate' if duplicate else 'pending',row['id']))
+            c.execute("UPDATE media SET title=?,path=?,sha256=?,download_state='done',upload_state=?,error='' WHERE id=?",(new_title[:500],str(final),digest,'duplicate' if duplicate else 'pending',row['id']))
     except Exception as e:
-        temp.unlink(missing_ok=True)
+        if temp_file: temp_file.unlink(missing_ok=True)
         with db() as c: c.execute("UPDATE media SET download_state='failed',error=? WHERE id=?",(safe_error(e),row['id']))
 
 def safe_error(e):
@@ -595,7 +620,7 @@ def save_settings(req,f):
     s=settings()
     try:
         for k in DEFAULTS:
-            if k in ('enabled','auto_upload','bot_commands','authorized','cookie_watch','cookie_notify'): s[k]='1' if k in f else '0'
+            if k in ('enabled','auto_upload','bot_commands','authorized','cookie_watch','cookie_notify','download_send_cookie','download_follow_redirects'): s[k]='1' if k in f else '0'
             elif k in ('feed_cookie','feed_cookie_origin'): continue
             elif k in ('bot_token','local_api_hash'):
                 if f.get(k): s[k]=f[k].strip()
@@ -604,8 +629,21 @@ def save_settings(req,f):
         datetime.strptime(s['hour'],'%H:%M'); ZoneInfo(s['timezone']); media_dir(s)
         for k,lo,hi in [('pages',1,100),('count',1,100),('max_mb',1,10000),('min_free_mb',0,1000000)]:
             if not lo<=int(s[k])<=hi: raise ValueError(k+' 超出范围')
-        if s['source_mode'] not in ('json','auto'): raise ValueError('媒体来源模式无效')
-        if s['feed_url']: checked_url(s['feed_url'],s)
+        if s['source_mode'] not in ('json','auto','ytdlp'): raise ValueError('媒体来源模式无效')
+        if s['download_engine'] not in ('auto','direct','hls','ytdlp'): raise ValueError('下载引擎模式无效')
+        if s['download_referer']:
+            ref=urlsplit(s['download_referer'])
+            if ref.scheme not in ('http','https') or not ref.hostname or any(ord(ch)<32 or ord(ch)>=127 for ch in s['download_referer']): raise ValueError('自定义 Referer 格式无效')
+        if s['download_ua'] and (len(s['download_ua'])>512 or any(ord(ch)<32 or ord(ch)>=127 for ch in s['download_ua'])):
+            raise ValueError('自定义 User-Agent 必须为单行 ASCII 字符且不超过 512 字符')
+        if s['feed_url']:
+            if s['source_mode']=='ytdlp':
+                lines=[x.strip() for x in s['feed_url'].splitlines() if x.strip()]
+                if len(lines)>10: raise ValueError('媒体来源地址最多 10 行')
+                for line in lines: validate_media_url(line,s,allow_empty_whitelist=True)
+                s['feed_url']='\n'.join(lines)
+            else:
+                checked_url(s['feed_url'],s)
         if not 5<=int(s['cookie_interval'])<=1440: raise ValueError('Cookie 检测间隔须为 5–1440 分钟')
         if f.get('clear_cookie')=='1': s['feed_cookie']=s['feed_cookie_origin']=''
         elif f.get('source_cookie'):
@@ -687,6 +725,36 @@ async def jobs(req:Request):
     try: queue(f.get('mode',''),int(f.get('n','1')))
     except ValueError as e: raise HTTPException(400,str(e))
     return redirect('/admin?msg=任务已加入队列')
+@app.post('/enqueue')
+async def enqueue(req:Request):
+    require(req,True); f=await form(req); s=settings()
+    from urllib.parse import quote
+    if s['authorized']!='1': return redirect('/admin?msg='+quote('请先勾选确认已获得下载及再分发授权并保存'))
+    raw_lines=[line.strip() for line in f.get('urls','').splitlines() if line.strip()]
+    custom_title=f.get('title','').strip()[:500]
+    if not raw_lines: return redirect('/admin?msg='+quote('请输入至少一条视频或页面链接'))
+    if len(raw_lines)>50: return redirect('/admin?msg='+quote('单次最多提交 50 条链接'))
+    added=0
+    try:
+        validated=[validate_media_url(line,s,allow_empty_whitelist=True) for line in raw_lines]
+        with db() as c:
+            for u in validated:
+                sk=hashlib.sha256(('manual\n'+u).encode()).hexdigest()
+                title=custom_title if (custom_title and len(validated)==1) else u[:500]
+                cur=c.execute('INSERT OR IGNORE INTO media(source_key,title,url) VALUES(?,?,?)',(sk,title,u))
+                if cur.rowcount: added+=1
+        queue('retry',max(1,len(validated)))
+    except Exception as e:
+        return redirect('/admin?msg='+quote('提交失败：'+safe_error(e)))
+    return redirect('/admin?msg='+quote(f'已新增 {added} 条媒体并加入下载队列'))
+@app.post('/retry/{mid}')
+async def retry_item(req:Request,mid:int):
+    require(req,True); await form(req)
+    with db() as c:
+        c.execute("UPDATE media SET download_state='pending',error='' WHERE id=? AND download_state='failed'",(mid,))
+    try: queue('retry',1)
+    except ValueError: pass
+    return redirect('/admin?msg=已加入重试下载队列')
 @app.post('/reconcile/{mid}')
 async def reconcile(req:Request,mid:int):
     require(req,True); f=await form(req); action=f.get('action')

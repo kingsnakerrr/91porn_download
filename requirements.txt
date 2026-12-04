@@ -3,5 +3,5 @@ starlette==0.46.2
 uvicorn==0.34.2
 httpx==0.28.1
 Jinja2==3.1.6
-
 cryptography==46.0.4
+yt-dlp>=2025.1.0

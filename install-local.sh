@@ -43,6 +43,19 @@ if [[ -n "$mode" ]]; then
 fi
 mkdir -p data local-bot-config
 chmod 700 data .env local-bot-config
+# Automatic pre-upgrade backup: preserve .env, SQLite database, and media records.
+if [ -f data/media.sqlite3 ]; then
+  docker compose stop remi-media 2>/dev/null || true
+  backup_dir="data/backups/pre-upgrade-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$backup_dir"
+  chmod 700 data/backups "$backup_dir"
+  cp -a .env "$backup_dir/.env"
+  cp -a data/media.sqlite3 "$backup_dir/media.sqlite3"
+  [ -f data/media.sqlite3-wal ] && cp -a data/media.sqlite3-wal "$backup_dir/media.sqlite3-wal"
+  [ -f data/media.sqlite3-shm ] && cp -a data/media.sqlite3-shm "$backup_dir/media.sqlite3-shm"
+  ls -1dt data/backups/pre-upgrade-* 2>/dev/null | tail -n +6 | xargs -r rm -rf --
+  echo "Pre-upgrade backup saved to: $backup_dir (existing settings, DB, Telegram sessions & media preserved)"
+fi
 media_root=$(sed -n 's/^MEDIA_DIR=//p' .env | head -n1)
 media_root=${media_root:-./media}
 mkdir -p -- "$media_root"
