@@ -6,22 +6,55 @@
 
 需要 Linux、Docker Engine、Docker Compose v2、openssl、curl 和常见 GNU 命令。首次安装将生成随机管理员 `admin` 和观看账号 `viewer` 密码，保留现有安装的 `.env`、数据库和媒体文件。解压源码可执行 `bash install.sh`。
 
-将本项目发布至 GitHub 后，可以直接执行（替换 `OWNER/REPO` 为实际公开仓库）：
+### 1. 首次安装 Docker（Debian / Ubuntu）
+
+在全新测试 VPS 上，以 root 执行以下命令；已有 Docker 的服务器请勿重复运行安装脚本。生产环境建议使用 [Docker 官方软件仓库安装指南](https://docs.docker.com/engine/install/)。
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/install.sh)
+apt-get update
+apt-get install -y curl ca-certificates openssl
+curl -fsSL https://get.docker.com -o get-docker.sh
+# Review the downloaded script before running it.
+sh get-docker.sh
+systemctl enable --now docker
+docker --version
+docker compose version
+docker info
 ```
 
-远程脚本内嵌本版本源码和校验值，默认安装到 `/opt/remi-media`，不需要二次克隆。先查看脚本再执行。私有仓库需要在 VPS 上安装并登录 `gh`，例如：
+如果 Docker 已安装但 `docker compose version` 报错，且已配置 Docker 官方 apt 软件源，可执行 `apt-get install -y docker-compose-plugin`。若 `docker info` 报错，检查 Docker 服务及 VPS 是否支持容器运行。
+
+### 2. 一键安装 / 升级
+
+确认 Docker 和 Compose 均可用后，公开仓库可使用：
 
 ```bash
-bash <(gh api -H 'Accept: application/vnd.github.raw+json' repos/OWNER/REPO/contents/install.sh?ref=main)
+bash <(curl -fsSL https://raw.githubusercontent.com/kingsnakerrr/91porn_download/main/install.sh)
+```
+
+远程脚本内嵌本版本源码和校验值，默认安装到 `/opt/remi-media`，不需要二次克隆。建议先下载、检查再执行，这种方式也能避免脚本提前退出导致 curl 管道报错：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kingsnakerrr/91porn_download/main/install.sh -o remi-install.sh
+# Review remi-install.sh before execution.
+bash remi-install.sh
+```
+
+### 常见安装报错
+
+- `Install Docker Engine and Docker Compose v2 first.`：缺少 Docker 或 Compose v2，请完成第 1 步。
+- `curl: (23) Failure writing output to destination`：在上述错误之后出现时，通常是脚本提前退出，curl 无法继续写入。请使用先下载再执行的方式排查。
+
+私有仓库需要在 VPS 上安装并登录 `gh`，例如：
+
+```bash
+bash <(gh api -H 'Accept: application/vnd.github.raw+json' 'repos/kingsnakerrr/91porn_download/contents/install.sh?ref=main')
 ```
 
 首次安装可指定媒体磁盘目录：
 
 ```bash
-REMI_MEDIA_ROOT=/mnt/disk/media bash <(curl -fsSL https://raw.githubusercontent.com/OWNER/REPO/main/install.sh)
+REMI_MEDIA_ROOT=/mnt/disk/media bash <(curl -fsSL https://raw.githubusercontent.com/kingsnakerrr/91porn_download/main/install.sh)
 ```
 
 已有安装若不在默认目录，指定 `REMI_INSTALL_DIR=/实际/安装目录` 后执行远程脚本。升级前先备份数据库和媒体文件；原 `.env` 中的媒体挂载优先，不会被 `REMI_MEDIA_ROOT` 覆盖。远程脚本只覆盖本项目源码和配置模板，不覆盖 `.env`、`data/` 或媒体目录。源码修改后若要重新发布内嵌安装包，执行 `python3 build-installer.py`。
@@ -75,19 +108,9 @@ docker compose down
 
 V2 计划支持 Google Drive Shared Drive：建议加入独立的存储接口、远端文件 ID、缓存、Range 播放和凭据管理；当前未实现 Google Drive API，也没有内置 rclone 部署。
 
-## 上传到个人 GitHub 私有仓库
+## GitHub 项目仓库
 
-安装 Git 和 GitHub CLI 后在项目目录运行：
-
-```bash
-gh auth login
-git init -b main
-git add .
-git commit -m "Initial media manager V1"
-gh repo create remi-media --private --source=. --remote=origin --push
-```
-
-已有仓库请使用自己的仓库地址，不要覆盖已有文件。之后可使用上方远程一键安装命令。请不要上传密码、Cookie、数据库或视频文件。
+本项目地址：https://github.com/kingsnakerrr/91porn_download 。更新源码前先备份，避免覆盖已有文件；请不要上传密码、Cookie、数据库或视频文件。
 
 ## 验证范围
 
