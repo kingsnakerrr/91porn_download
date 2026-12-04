@@ -1,4 +1,4 @@
-# 惹咪之北91影视 · V1.2
+# 惹咪之北91影视 · V1.3
 
 私有影视管理系统，适用于拥有下载和再分发权利的媒体。此版本使用授权 JSON 清单，不包含 91porn 专用解析器、付费或登录绕过功能，也没有连接该网站验证。首次启动时所有自动采集与上传开关关闭。
 
@@ -78,7 +78,7 @@ media/
 
 ## Telegram
 
-创建机器人，并将其加入你有权管理的频道、授予发布消息权限。填写 Bot Token、频道 `@username` 或 `-100...` 数字 ID；开启自动上传。普通 Bot API 单个视频最大 50 MB；如果自行部署 Telegram Local Bot API，可填其地址，单个文件上限 2000 MB（此项目不包含 Local Bot API 部署）。机器人管理员填数字用户 ID，可在私聊使用 `/run` 和 `/status`；启用命令前确认机器人没有被其他轮询程序或 webhook 使用。上传带影片标题；若网络超时或服务端异常造成结果不明确，状态为 unknown，先核对频道再手动标记，避免重复发送。更换频道不会自动重新发送已标记完成的条目。
+创建机器人，并将其加入你有权管理的频道、授予发布消息权限。填写 Bot Token、频道 `@username` 或 `-100...` 数字 ID；开启自动上传。普通 Bot API 单个视频最大 50 MB；如果自行部署 Telegram Local Bot API，可填其地址，单个文件上限 2000 MB（V1.3 支持内置 Local Bot API 或填写已有外部服务地址）。机器人管理员填数字用户 ID，可在私聊使用 `/run` 和 `/status`；启用命令前确认机器人没有被其他轮询程序或 webhook 使用。上传带影片标题；若网络超时或服务端异常造成结果不明确，状态为 unknown，先核对频道再手动标记，避免重复发送。更换频道不会自动重新发送已标记完成的条目。
 
 ## 定时与去重
 
@@ -112,3 +112,22 @@ gh repo create remi-media --private --source=. --remote=origin --push
 ## 验证范围
 
 V1 已在本地 Python 环境检查语法、模板、登录/退出、角色权限、CSRF、任务提交与媒体库页面；V1.1 新增目录浏览及归档、安装脚本测试。尚未在真实 VPS 上构建 Docker 镜像，也未使用真实媒体源、机器人或 Google Drive 进行联调。上线前请先用小型授权 MP4 和测试频道验证。
+
+## V1.3 内置 Local Bot API（原始文件上传）
+
+升级会额外部署 `telegram-bot-api` 容器（aiogram 的第三方镜像，运行 Telegram 开源服务），未填写凭据时仅待机，不映射公网端口。Docker 镜像需要可从 Docker Hub 拉取。旧 `.env`、数据库、已登记媒体磁盘和下载记录保留；升级前应备份并停止运行中的任务。
+
+1. 将新版完整源码上传到自己的 GitHub 仓库，或将新版 `install.sh` 上传到 VPS 的 `/root`，执行 `bash /root/install.sh`。
+2. 登录管理后台，在 Telegram 设置选“内置 Local Bot API（2000 MB）”，填写 App API ID、App API Hash（空白保留旧值）、本项目独立的 Bot Token、频道及管理员 ID。
+3. 上传方式选“原始文件（sendDocument）”，单文件下载上限建议 2000 MB 或以下，保存全部设置。内置 API 地址自动使用 `http://telegram-bot-api:8081`，无需手动填地址。
+4. 首次启用点击“切换并测试连接”，先等待本地服务启动。此操作会注销该 Token 的官方 API 会话（Telegram 官方迁移要求），不会改变其他 Token。不要使用正在被其他项目调用的 Token，也不要同时使用同一个机器人轮询。已成功注销但连接测试失败时可再次测试。
+5. 测试通过后，打开“下载完成后自动上传 Telegram”，保存。普通官方 API 50 MB，本地 API 2000 MB；sendDocument 上传文件原始字节、标题在说明中，频道内以文件形式显示。sendVideo 为视频播放器显示方式。媒体仍须有下载和再分发授权，并配置有效 JSON 清单。
+6. 如果要返回官方 API，先在后台确认关闭本地会话；操作会删除机器人 webhook、关闭本地会话、暂停自动上传与命令。Telegram 可能限制刚启动的本地实例关闭及刚注销后重新登入云端（至少 10 分钟），失败时请等待再试。切换后再次测试、按需启用自动上传。
+
+本地服务状态：`docker compose ps`；诊断：`docker compose logs --tail=30 telegram-bot-api`。API Hash 保存在受限服务器配置与数据库内，不应上传 GitHub；`local-bot-config/` 已排除。不要将后台公网 HTTP 用于输入凭据，建议配置 HTTPS 或 SSH 隧道。
+
+GitHub 一键安装/升级（仅在你上传新版 install.sh 后生效）：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/kingsnakerrr/91porn_download/main/install.sh)
+```

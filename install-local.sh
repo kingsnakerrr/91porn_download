@@ -41,8 +41,8 @@ if [[ -n "$mode" ]]; then
     fi
   done
 fi
-mkdir -p data
-chmod 700 data .env
+mkdir -p data local-bot-config
+chmod 700 data .env local-bot-config
 media_root=$(sed -n 's/^MEDIA_DIR=//p' .env | head -n1)
 media_root=${media_root:-./media}
 mkdir -p -- "$media_root"

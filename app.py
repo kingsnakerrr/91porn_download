@@ -1,4 +1,5 @@
-import os, sqlite3, secrets, hashlib, hmac, json, time, threading, random, shutil, logging
+import os, sqlite3, secrets, hashlib, hmac, json, time, threading, random, shutil, logging, re, socket
+from starlette.concurrency import run_in_threadpool
 from pathlib import Path
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -20,7 +21,14 @@ SECRET=os.environ.get('SESSION_SECRET','')
 if len(SECRET)<32: raise RuntimeError('Set SESSION_SECRET with at least 32 characters')
 ENV=Environment(loader=FileSystemLoader(BASE/'templates'),autoescape=select_autoescape(['html']))
 STOP=threading.Event(); WAKE=threading.Event(); LOG=logging.getLogger('media')
-DEFAULTS={'feed_url':'','allowed_hosts':'','enabled':'0','schedule_mode':'home','hour':'04:00','timezone':'Asia/Shanghai','pages':'3','count':'10','media_path':'/media','auto_upload':'0','bot_token':'','channel':'','bot_admins':'','bot_commands':'0','bot_api':'https://api.telegram.org','max_mb':'2048','min_free_mb':'1024','authorized':'0'}
+DEFAULTS={'feed_url':'','allowed_hosts':'','enabled':'0','schedule_mode':'home','hour':'04:00','timezone':'Asia/Shanghai','pages':'3','count':'10','media_path':'/media','auto_upload':'0','bot_token':'','channel':'','bot_admins':'','bot_commands':'0','bot_api':'https://api.telegram.org','max_mb':'2048','min_free_mb':'1024','authorized':'0','bot_mode':'external','local_api_id':'','local_api_hash':'','send_mode':'document'}
+
+LOCAL_API='http://telegram-bot-api:8081'
+LOCAL_CONFIG=Path(os.environ.get('LOCAL_BOT_CONFIG_DIR','/local-bot-config'))
+TG_LOCK=threading.RLock()
+# Never log request URLs containing bot tokens.
+logging.getLogger('httpx').setLevel(logging.WARNING)
+logging.getLogger('httpcore').setLevel(logging.WARNING)
 
 @contextmanager
 def db():
@@ -57,6 +65,37 @@ def init():
 
 def settings():
     with db() as c: return dict(c.execute('SELECT k,v FROM settings').fetchall())
+def local_config(s):
+    if s['bot_mode']!='local':
+        (LOCAL_CONFIG/'credentials').unlink(missing_ok=True)
+        return
+    if not re.fullmatch(r'[1-9][0-9]{0,11}',s['local_api_id']) or not re.fullmatch(r'[a-fA-F0-9]{32}',s['local_api_hash']):
+        raise ValueError('请输入有效 App API ID 和 32 位十六进制 API Hash')
+    LOCAL_CONFIG.mkdir(parents=True,exist_ok=True,mode=0o700)
+    p=LOCAL_CONFIG/'credentials'; content=s['local_api_id']+'\n'+s['local_api_hash']+'\n'
+    if p.exists() and p.read_text()==content: return
+    tmp=LOCAL_CONFIG/('credentials.'+secrets.token_hex(8))
+    fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    try:
+        with os.fdopen(fd,'w') as f: f.write(content)
+        tmp.replace(p)
+    finally: tmp.unlink(missing_ok=True)
+
+def endpoint(s):
+    return LOCAL_API if s['bot_mode']=='local' else s['bot_api'].rstrip('/')
+
+def bot_key(s):
+    return hashlib.sha256(s['bot_token'].encode()).hexdigest()
+
+def ready_key(s):
+    return hashlib.sha256((s['bot_token']+'\n'+s['local_api_id']+'\n'+s['local_api_hash']).encode()).hexdigest()
+
+def local_ready(s):
+    return s.get('local_ready_key')==ready_key(s)
+
+def put_setting(k,v):
+    with db() as c: c.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',(k,v))
+
 def event(msg):
     with db() as c:
         c.execute('INSERT INTO events(message) VALUES(?)',(msg[:500],)); c.execute('DELETE FROM events WHERE id < (SELECT COALESCE(MAX(id),0)-1000 FROM events)')
@@ -160,25 +199,65 @@ def safe_error(e):
     if isinstance(e,httpx.RequestError): return '网络连接失败或超时'
     return str(e)[:250] if isinstance(e,ValueError) else type(e).__name__
 
-def tg(s,method,**kw):
-    token=s['bot_token']; endpoint=s['bot_api'].rstrip('/')
-    if not token or not s['channel']: raise ValueError('请配置机器人和频道')
-    with httpx.Client(timeout=httpx.Timeout(600,connect=15),trust_env=False) as client:
-        r=client.post(f'{endpoint}/bot{token}/{method}',**kw)
+def tg_request(endpoint_url,token,method,**kw):
+    if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+',token): raise ValueError('Bot Token 格式无效')
+    with httpx.Client(timeout=httpx.Timeout(600,connect=15),trust_env=False,follow_redirects=False) as client:
+        r=client.post(f'{endpoint_url}/bot{token}/{method}',**kw)
         if r.status_code==429: raise ValueError('Telegram 限流，请稍后手动同步')
+        if r.status_code in (400,401,403,409): raise ValueError(f'Telegram HTTP {r.status_code}，请检查 Token、权限、会话或频道配置')
         r.raise_for_status(); j=r.json()
         if not j.get('ok'): raise ValueError('Telegram 返回失败')
         return j['result']
+
+def tg(s,method,**kw):
+    with TG_LOCK:
+        current=settings()
+        if (endpoint(current),current['bot_token'])!=(endpoint(s),s['bot_token']): raise ValueError('Telegram 设置已变更，请重试')
+        if current['bot_mode']=='local' and not local_ready(current): raise ValueError('请先保存本地 API 配置，再点击切换并测试连接')
+        if not s['bot_token']: raise ValueError('请配置机器人 Token')
+        return tg_request(endpoint(s),s['bot_token'],method,**kw)
+
+def test_bot(migrate=False):
+    if not TG_LOCK.acquire(blocking=False): raise ValueError('Telegram 正在执行任务，请稍后重试')
+    try:
+        s=settings(); token=s['bot_token']
+        if s['bot_mode']=='local': put_setting('local_ready_key','')
+        if not token: raise ValueError('请先保存 Bot Token')
+        if s['bot_mode']=='local':
+            local_config(s)
+            # Verify the local TCP listener is available before migrating the bot.
+            try:
+                with socket.create_connection(('telegram-bot-api',8081),timeout=5): pass
+            except OSError: raise ValueError('本地 API 正在启动或无法连接，请稍后重试')
+            if s.get('local_migrated_bot')!=bot_key(s):
+                if not migrate: raise ValueError('首次切换需要点击切换并测试连接')
+                if tg_request('https://api.telegram.org',token,'logOut') is not True: raise ValueError('官方 API 注销失败')
+                put_setting('local_migrated_bot',bot_key(s))
+            result=tg_request(LOCAL_API,token,'getMe')
+        else:
+            result=tg_request(endpoint(s),token,'getMe')
+        if s['channel']:
+            # Check membership and channel access, without sending a message.
+            chat=tg_request(endpoint(s),token,'getChat',data={'chat_id':s['channel']})
+            if chat.get('type')=='channel':
+                member=tg_request(endpoint(s),token,'getChatMember',data={'chat_id':s['channel'],'user_id':str(result['id'])})
+                if member.get('status')!='creator' and not (member.get('status')=='administrator' and member.get('can_post_messages')): raise ValueError('机器人没有频道发布权限')
+        if s['bot_mode']=='local': put_setting('local_ready_key',ready_key(s))
+        return '连接成功：@'+str(result.get('username','bot'))+'；'+('已检查频道访问权限' if s['channel'] else '尚未填写频道')
+    finally: TG_LOCK.release()
 
 def upload(row,s):
     if row['download_state']!='done' or row['upload_state'] in ('done','duplicate','unknown'): return
     if s['authorized']!='1': return
     if not s['bot_token'] or not s['channel']: return
     try:
-        p=storage_path(row['path']); limit=50 if s['bot_api'].rstrip('/')=='https://api.telegram.org' else 2000
+        p=storage_path(row['path']); limit=50 if endpoint(s)=='https://api.telegram.org' else 2000
         if p.stat().st_size>limit*1000**2: raise ValueError(f'超过 Telegram {limit} MB 上传上限')
         with db() as c: c.execute("UPDATE media SET upload_state='uploading' WHERE id=?",(row['id'],))
-        with p.open('rb') as f: result=tg(s,'sendVideo',data={'chat_id':s['channel'],'caption':row['title'][:1024],'supports_streaming':'true'},files={'video':(p.name,f,'video/mp4')})
+        with p.open('rb') as f:
+            data={'chat_id':s['channel'],'caption':row['title'][:1024]}
+            if s['send_mode']=='document': result=tg(s,'sendDocument',data=data,files={'document':(p.name,f,'video/mp4')})
+            else: result=tg(s,'sendVideo',data={**data,'supports_streaming':'true'},files={'video':(p.name,f,'video/mp4')})
         with db() as c: c.execute("UPDATE media SET upload_state='done',message_id=?,error='' WHERE id=?",(str(result['message_id']),row['id']))
         time.sleep(1.1)
     except Exception as e:
@@ -240,7 +319,7 @@ def bot_worker():
 
 @asynccontextmanager
 async def life(app):
-    init(); STOP.clear(); threading.Thread(target=worker,daemon=True).start(); threading.Thread(target=bot_worker,daemon=True).start(); yield; STOP.set(); WAKE.set()
+    init(); local_config(settings()); STOP.clear(); threading.Thread(target=worker,daemon=True).start(); threading.Thread(target=bot_worker,daemon=True).start(); yield; STOP.set(); WAKE.set()
 app=FastAPI(lifespan=life,docs_url=None,redoc_url=None,openapi_url=None)
 app.mount('/static',StaticFiles(directory=BASE/'static'),name='static')
 
@@ -321,7 +400,7 @@ def admin(req:Request):
     require(req,True); s=settings()
     with db() as c:
         rows=c.execute('SELECT * FROM media ORDER BY id DESC LIMIT 100').fetchall(); jobs=c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 30').fetchall(); counts=[c.execute('SELECT count(*) FROM media '+where).fetchone()[0] for where in ['',"WHERE download_state='done'","WHERE upload_state='done'","WHERE download_state='failed' OR upload_state IN ('failed','unknown')"]]
-    return render(req,'admin.html',s=s,rows=rows,jobs=jobs,counts=counts,msg=req.query_params.get('msg',''))
+    return render(req,'admin.html',s=s,local_is_ready=local_ready(s),rows=rows,jobs=jobs,counts=counts,msg=req.query_params.get('msg',''))
 @app.get('/api/storage/directories')
 def storage_directories(req:Request,path:str='/storage'):
     require(req,True)
@@ -352,7 +431,7 @@ async def save(req:Request):
     try:
         for k in DEFAULTS:
             if k in ('enabled','auto_upload','bot_commands','authorized'): s[k]='1' if k in f else '0'
-            elif k=='bot_token':
+            elif k in ('bot_token','local_api_hash'):
                 if f.get(k): s[k]=f[k].strip()
             elif k in f: s[k]=f[k].strip()
         if s['schedule_mode'] not in ('home','pages','trending','random'): raise ValueError('定时类型无效')
@@ -360,12 +439,53 @@ async def save(req:Request):
         for k,lo,hi in [('pages',1,100),('count',1,100),('max_mb',1,10000),('min_free_mb',0,1000000)]:
             if not lo<=int(s[k])<=hi: raise ValueError(k+' 超出范围')
         if s['feed_url']: checked_url(s['feed_url'],s)
+        if s['bot_mode'] not in ('local','external') or s['send_mode'] not in ('video','document'): raise ValueError('Telegram 模式无效')
         api=urlsplit(s['bot_api']);
         if api.scheme not in ('http','https') or not api.hostname or api.username or api.password or api.query or api.fragment: raise ValueError('Bot API 地址无效')
-        with db() as c:
-            for k in DEFAULTS: c.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',(k,s[k]))
+        if not TG_LOCK.acquire(blocking=False): raise ValueError('Telegram 正在执行任务，请稍后保存')
+        try:
+            old=settings()
+            if old['bot_mode']=='local' and old.get('local_migrated_bot')==bot_key(old) and old['bot_token']==s['bot_token'] and s['bot_mode']!='local':
+                raise ValueError('该机器人已迁移至本地 API。返回官方服务前请先使用后台的关闭本地会话功能，再等待 Telegram 限制解除。')
+            local_config(s)
+            with db() as c:
+                for k in DEFAULTS: c.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',(k,s[k]))
+            # Avoid polling or uploading until an explicit connection test succeeds.
+            if old['bot_mode']!=s['bot_mode'] or ready_key(old)!=ready_key(s) or old['channel']!=s['channel']: put_setting('local_ready_key','')
+        finally: TG_LOCK.release()
         WAKE.set(); return redirect('/admin?msg=设置已保存')
     except Exception as e: return HTMLResponse(ENV.get_template('error.html').render(user=user(req),csrf=sign(req.cookies.get('sid','')),msg=safe_error(e)),400)
+@app.post('/telegram/test')
+async def telegram_test(req:Request):
+    require(req,True); f=await form(req)
+    try: msg=await run_in_threadpool(test_bot,f.get('migrate')=='1')
+    except Exception as e: msg=safe_error(e)
+    from urllib.parse import quote
+    return redirect('/admin?msg='+quote(msg))
+
+def release_local():
+    if not TG_LOCK.acquire(blocking=False): raise ValueError('Telegram 正在执行任务，请稍后重试')
+    try:
+        s=settings()
+        if s['bot_mode']!='local' or s.get('local_migrated_bot')!=bot_key(s): raise ValueError('当前机器人未迁移到内置 API')
+        tg_request(LOCAL_API,s['bot_token'],'deleteWebhook')
+        if tg_request(LOCAL_API,s['bot_token'],'close') is not True: raise ValueError('本地会话关闭失败')
+        with db() as c:
+            for k,v in {'local_ready_key':'','local_migrated_bot':'','bot_mode':'external','bot_api':'https://api.telegram.org','auto_upload':'0','bot_commands':'0'}.items():
+                c.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',(k,v))
+        (LOCAL_CONFIG/'credentials').unlink(missing_ok=True)
+        return '已关闭本地会话并暂停自动上传、机器人命令。等待 Telegram 限制解除后测试官方 API。'
+    finally: TG_LOCK.release()
+
+@app.post('/telegram/release')
+async def telegram_release(req:Request):
+    require(req,True); f=await form(req)
+    if f.get('confirm')!='1': raise HTTPException(400,'请确认关闭本地会话')
+    try: msg=await run_in_threadpool(release_local)
+    except Exception as e: msg=safe_error(e)
+    from urllib.parse import quote
+    return redirect('/admin?msg='+quote(msg))
+
 @app.post('/jobs')
 async def jobs(req:Request):
     require(req,True); f=await form(req)

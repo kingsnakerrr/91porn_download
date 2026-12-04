@@ -9,7 +9,23 @@ services:
       - "${BIND_IP:-127.0.0.1}:${WEB_PORT:-8091}:8080"
     volumes:
       - ./data:/data
+      - ./local-bot-config:/local-bot-config
       - "${MEDIA_DIR:-./media}:/media"
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
+  telegram-bot-api:
+    image: aiogram/telegram-bot-api:latest
+    restart: unless-stopped
+    init: true
+    entrypoint: ["/bin/sh", "/supervisor.sh"]
+    volumes:
+      - ./local-bot-config:/config:ro
+      - ./local-bot-supervisor.sh:/supervisor.sh:ro
+      - local-bot-data:/var/lib/telegram-bot-api
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    stop_grace_period: 45s
+volumes:
+  local-bot-data:
