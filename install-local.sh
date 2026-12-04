@@ -49,7 +49,23 @@ mkdir -p -- "$media_root"
 printf 'VPS media root: %s\n' "$(realpath -- "$media_root")"
 command -v python3 >/dev/null && command -v findmnt >/dev/null || { echo "Install python3 and util-linux first."; exit 1; }
 python3 storage-setup.py
+# Prepare only the API data volume, before starting the restricted service.
+# Existing bot credentials and database are left unchanged.
+docker compose stop telegram-bot-api
+docker compose create --no-build telegram-bot-api
+cid=$(docker compose ps -aq telegram-bot-api)
+[[ -n "$cid" ]] || { echo 'Cannot find Local Bot API container'; exit 1; }
+vol=$(docker inspect -f '{{range .Mounts}}{{if and (eq .Destination "/var/lib/telegram-bot-api") (eq .Type "volume")}}{{.Name}}{{end}}{{end}}' "$cid")
+image=$(docker inspect -f '{{.Image}}' "$cid")
+[[ -n "$vol" && -n "$image" ]] || { echo 'Cannot find Local Bot API data volume or image'; exit 1; }
+docker run --rm --network none --user 0:0 \
+  --mount "type=volume,src=$vol,dst=/work,volume-nocopy" \
+  --entrypoint /bin/sh "$image" \
+  -c 'chown -R 0:0 /work && chmod 700 /work && touch /work/.remi-initialized'
 docker compose up -d --build
+# Validate writes with the actual restricted runtime, not the helper container.
+docker compose exec -T telegram-bot-api sh -c 'f=$(mktemp /var/lib/telegram-bot-api/.write-test.XXXXXX) && rm -f "$f"'
+echo 'Local Bot API data directory: writable'
 port=$(sed -n 's/^WEB_PORT=//p' .env | head -n1)
 port=${port:-8091}
 bind=$(sed -n 's/^BIND_IP=//p' .env | head -n1)
