@@ -1,5 +1,6 @@
 import base64
 from cryptography.fernet import Fernet, InvalidToken
+from hls_selftest import run_selftest
 import os, sqlite3, secrets, hashlib, hmac, json, time, threading, random, shutil, logging, re, socket
 from starlette.concurrency import run_in_threadpool
 from pathlib import Path
@@ -587,7 +588,11 @@ def storage_directories(req:Request,path:str='/storage'):
 
 @app.post('/settings')
 async def save(req:Request):
-    require(req,True); f=await form(req); s=settings()
+    require(req,True); f=await form(req)
+    return await run_in_threadpool(save_settings,req,f)
+
+def save_settings(req,f):
+    s=settings()
     try:
         for k in DEFAULTS:
             if k in ('enabled','auto_upload','bot_commands','authorized','cookie_watch','cookie_notify'): s[k]='1' if k in f else '0'
@@ -613,7 +618,7 @@ async def save(req:Request):
         if s['bot_mode'] not in ('local','external') or s['send_mode'] not in ('video','document'): raise ValueError('Telegram 模式无效')
         api=urlsplit(s['bot_api']);
         if api.scheme not in ('http','https') or not api.hostname or api.username or api.password or api.query or api.fragment: raise ValueError('Bot API 地址无效')
-        if not TG_LOCK.acquire(blocking=False): raise ValueError('Telegram 正在执行任务，请稍后保存')
+        if not TG_LOCK.acquire(timeout=40): raise ValueError('Telegram 正在执行任务，请稍后保存')
         try:
             old=settings()
             if old['bot_mode']=='local' and old.get('local_migrated_bot')==bot_key(old) and old['bot_token']==s['bot_token'] and s['bot_mode']!='local':
@@ -626,6 +631,17 @@ async def save(req:Request):
         finally: TG_LOCK.release()
         WAKE.set(); return redirect('/admin?msg=设置已保存')
     except Exception as e: return HTMLResponse(ENV.get_template('error.html').render(user=user(req),csrf=sign(req.cookies.get('sid','')),msg=safe_error(e)),400)
+@app.post('/hls/selftest')
+async def hls_selftest(req:Request):
+    require(req,True); await form(req)
+    from urllib.parse import quote
+    try:
+        result=await run_in_threadpool(run_selftest)
+        msg=f"M3U8 自检通过：{result['segments']} 个分片，MP4 {result['duration']} 秒，H.264/AAC，解码视频 SHA-256 一致；测试文件已清理。"
+    except Exception as e:
+        msg='M3U8 自检失败：'+safe_error(e)
+    return redirect('/admin?msg='+quote(msg))
+
 @app.post('/source/test')
 async def source_test(req:Request):
     require(req,True); await form(req)
